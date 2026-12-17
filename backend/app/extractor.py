@@ -15,26 +15,80 @@ from app.config import HTTP_TIMEOUT_SECONDS, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB
 
 _PDF_MAGIC_HEADER = b"%PDF-"
 _FULL_WIDTH_THRESHOLD = 0.6
+_CENTER_SPAN_TOLERANCE = 10.0
+_MAX_ARXIV_INPUT_LENGTH = 256
+_ASCII_SPACE_ORD = 32
+_HTTP_NOT_FOUND = 404
 _ALLOWED_ARXIV_HOSTS = frozenset({"arxiv.org", "www.arxiv.org", "export.arxiv.org"})
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 _ARXIV_PDF_URL_TEMPLATE = "https://arxiv.org/pdf/{paper_id}.pdf"
 _DEFAULT_UPLOAD_TITLE = "Uploaded PDF"
 
+_LIGATURE_TABLE = str.maketrans(
+    {
+        "\ufb00": "ff",
+        "\ufb01": "fi",
+        "\ufb02": "fl",
+        "\ufb03": "ffi",
+        "\ufb04": "ffl",
+        "\ufb05": "ft",
+        "\ufb06": "st",
+        "\u00a0": " ",
+        "\u00ad": "",
+        "\u200b": "",
+        "\u200c": "",
+        "\u200d": "",
+        "\ufeff": "",
+    }
+)
+
+_KEEP_HYPHEN_PREFIXES = frozenset(
+    {
+        "anti",
+        "co",
+        "cross",
+        "end",
+        "fine",
+        "full",
+        "high",
+        "inter",
+        "intra",
+        "low",
+        "multi",
+        "non",
+        "over",
+        "post",
+        "pre",
+        "re",
+        "real",
+        "self",
+        "semi",
+        "state",
+        "sub",
+        "three",
+        "two",
+        "under",
+        "well",
+    }
+)
+_DEHYPHENATE_RE = re.compile(r"([A-Za-z]{2,})-\n([a-z]{2,})")
+
 # Matches new-style (YYMM.NNNN[N]) and old-style (archive[.class]/YYMMNNN) IDs
 _ARXIV_ID_RE = re.compile(
     r"^(?P<id>(?:\d{4}\.\d{4,5}|[a-z\-]+(?:\.[A-Za-z]{2})?/\d{7}))"
-    r"(?P<version>v\d+)?$"
+    r"(?P<version>v[1-9]\d*)?$"
 )
 
 # Standalone section headings for stripping References, Bibliography, and Appendix
 _SECTION_PREFIX = r"(?:(?:\d+(?:\.\d+)*\.?|[IVXLC]+\.?|[A-Z]\.)\s+)?"
 _REFS_OR_BIB_HEADING_RE = re.compile(
-    rf"^{_SECTION_PREFIX}(?i:references|bibliography)\s*$"
+    rf"^{_SECTION_PREFIX}(?i:references|bibliography):?\s*$"
 )
 _APPENDIX_HEADING_RE = re.compile(
     rf"^{_SECTION_PREFIX}(?i:appendi(?:x|ces))"
     r"(?:\s+(?:[A-Z](?:\.\d+)*|\d+(?:\.\d+)*))?(?:\s*[:.\-]\s+.*)?$"
 )
+_TOC_ENTRY_RE = re.compile(r"(?:\.{2,}|\s{2,})\s*\d+\s*$")
 
 
 class PaperPayload(TypedDict):
@@ -72,6 +126,10 @@ def parse_arxiv_id(raw_input: str) -> tuple[str, str | None]:
     cleaned = raw_input.strip()
     if not cleaned:
         raise ValueError("arXiv input cannot be empty.")
+    if len(cleaned) > _MAX_ARXIV_INPUT_LENGTH:
+        raise ValueError("arXiv input exceeds maximum allowed length.")
+    if any(ord(ch) < _ASCII_SPACE_ORD for ch in cleaned):
+        raise ValueError("arXiv input contains invalid control characters.")
 
     candidate = cleaned
     lowered = cleaned.lower()
@@ -125,18 +183,30 @@ def validate_pdf_bytes(pdf_bytes: bytes) -> None:
         raise ValueError("Invalid file format: missing %PDF- magic header.")
 
 
+def _is_spanning_block(block: _TextBlock, page_width: float) -> bool:
+    """Return True if a block is full-width or straddles the page center gutter."""
+    if page_width <= 0:
+        return False
+    if block.width > _FULL_WIDTH_THRESHOLD * page_width:
+        return True
+    midpoint = page_width / 2.0
+    return (
+        block.x0 < midpoint - _CENTER_SPAN_TOLERANCE
+        and block.x1 > midpoint + _CENTER_SPAN_TOLERANCE
+    )
+
+
 def _sort_page_blocks(blocks: list[_TextBlock], page_width: float) -> list[_TextBlock]:
     """Order full-width blocks vertically with left-before-right narrow bands."""
     if not blocks:
         return []
 
     midpoint = page_width / 2.0
-    width_cutoff = _FULL_WIDTH_THRESHOLD * page_width
     full_width_blocks: list[_TextBlock] = []
     narrow_blocks: list[_TextBlock] = []
 
     for block in blocks:
-        if page_width > 0 and block.width > width_cutoff:
+        if _is_spanning_block(block, page_width):
             full_width_blocks.append(block)
         else:
             narrow_blocks.append(block)
@@ -166,9 +236,27 @@ def _sort_page_blocks(blocks: list[_TextBlock], page_width: float) -> list[_Text
     return ordered
 
 
+def _normalize_line_text(text: str) -> str:
+    """Normalize PDF ligatures, non-breaking spaces, and zero-width characters."""
+    return text.translate(_LIGATURE_TABLE).strip()
+
+
+def _dehyphenate_block_text(text: str) -> str:
+    """Join soft-wrapped words across line breaks while preserving compounds/math."""
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix, suffix = match.group(1), match.group(2)
+        if prefix.lower() in _KEEP_HYPHEN_PREFIXES:
+            return f"{prefix}-{suffix}"
+        return f"{prefix}{suffix}"
+
+    return _DEHYPHENATE_RE.sub(_replace, text)
+
+
 def _line_text(line: dict[str, Any]) -> str:
-    """Concatenate span texts within a PyMuPDF dict line."""
-    return "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+    """Concatenate and normalize span texts within a PyMuPDF dict line."""
+    raw = "".join(span.get("text", "") for span in line.get("spans", []))
+    return _normalize_line_text(raw)
 
 
 def _group_contiguous_lines(
@@ -190,7 +278,13 @@ def _group_contiguous_lines(
         )
         if ly0 - cur_y1 > 1.5 * line_height:
             blocks.append(
-                _TextBlock(cur_x0, cur_y0, cur_x1, cur_y1, "\n".join(cur_texts))
+                _TextBlock(
+                    cur_x0,
+                    cur_y0,
+                    cur_x1,
+                    cur_y1,
+                    _dehyphenate_block_text("\n".join(cur_texts)),
+                )
             )
             cur_x0, cur_y0, cur_x1, cur_y1 = lx0, ly0, lx1, ly1
             cur_texts = [text]
@@ -201,7 +295,15 @@ def _group_contiguous_lines(
             cur_y1 = max(cur_y1, ly1)
             cur_texts.append(text)
 
-    blocks.append(_TextBlock(cur_x0, cur_y0, cur_x1, cur_y1, "\n".join(cur_texts)))
+    blocks.append(
+        _TextBlock(
+            cur_x0,
+            cur_y0,
+            cur_x1,
+            cur_y1,
+            _dehyphenate_block_text("\n".join(cur_texts)),
+        )
+    )
     return blocks
 
 
@@ -245,7 +347,7 @@ def _extract_page_text_blocks(page: fitz.Page) -> list[_TextBlock]:
                 text_blocks.extend(_group_contiguous_lines(right_lines))
                 continue
 
-        joined = "\n".join(item[4] for item in parsed_lines)
+        joined = _dehyphenate_block_text("\n".join(item[4] for item in parsed_lines))
         text_blocks.append(_TextBlock(x0=bx0, y0=by0, x1=bx1, y1=by1, text=joined))
 
     return text_blocks
@@ -258,21 +360,37 @@ def extract_text_column_safe(pdf_bytes: bytes) -> str:
     try:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     except Exception as exc:
-        raise ValueError(f"Failed to parse PDF document: {exc}") from exc
+        raise ValueError("Failed to parse corrupted or invalid PDF document.") from exc
 
     with doc:
+        if doc.is_encrypted:
+            raise ValueError(
+                "PDF is password-protected or encrypted and cannot be extracted."
+            )
         if doc.page_count == 0:
             raise ValueError("PDF document contains no pages.")
 
         page_chunks: list[str] = []
-        for page_index, page in enumerate(doc, start=1):
-            text_blocks = _extract_page_text_blocks(page)
-            ordered_blocks = _sort_page_blocks(text_blocks, float(page.rect.width))
-            body = "\n\n".join(block.text for block in ordered_blocks)
-            if body:
-                page_chunks.append(f"[[PAGE {page_index}]]\n{body}")
-            else:
-                page_chunks.append(f"[[PAGE {page_index}]]")
+        has_extractable_text = False
+        try:
+            for page_index, page in enumerate(doc, start=1):
+                text_blocks = _extract_page_text_blocks(page)
+                ordered_blocks = _sort_page_blocks(text_blocks, float(page.rect.width))
+                body = "\n\n".join(block.text for block in ordered_blocks)
+                if body:
+                    has_extractable_text = True
+                    page_chunks.append(f"[[PAGE {page_index}]]\n{body}")
+                else:
+                    page_chunks.append(f"[[PAGE {page_index}]]")
+        except Exception as exc:
+            raise ValueError(
+                "Failed to extract text from corrupted PDF document."
+            ) from exc
+
+    if not has_extractable_text:
+        raise ValueError(
+            "PDF contains no extractable text (it may be scanned or image-only)."
+        )
 
     return "\n\n".join(page_chunks)
 
@@ -285,12 +403,13 @@ def strip_references_and_appendices(text: str) -> str:
     lines = text.splitlines()
     for idx, line in enumerate(lines):
         stripped = line.strip()
-        if not stripped:
+        if not stripped or _TOC_ENTRY_RE.search(stripped):
             continue
         if _REFS_OR_BIB_HEADING_RE.match(stripped) or _APPENDIX_HEADING_RE.match(
             stripped
         ):
-            return "\n".join(lines[:idx]).rstrip()
+            truncated = "\n".join(lines[:idx]).rstrip()
+            return truncated if truncated.strip() else text
 
     return text
 
@@ -304,6 +423,78 @@ def _extract_and_hash_pdf(pdf_bytes: bytes) -> tuple[str, str]:
     return content_hash, extracted_text
 
 
+def _validate_arxiv_http_url(url: httpx.URL) -> None:
+    """Ensure every arXiv HTTP request or redirect stays on HTTPS arxiv.org."""
+    host = (url.host or "").lower()
+    is_arxiv_host = host == "arxiv.org" or host.endswith(".arxiv.org")
+    if (
+        url.scheme.lower() != "https"
+        or not is_arxiv_host
+        or url.port is not None
+        or url.username
+        or url.password
+    ):
+        raise ValueError(
+            f"Blocked unsafe or non-arXiv redirect target: {url.scheme}://{host}"
+        )
+
+
+def _validate_request_hook(request: httpx.Request) -> None:
+    """Validate each outgoing httpx request hop before sending."""
+    _validate_arxiv_http_url(request.url)
+
+
+def _download_arxiv_pdf(pdf_url: str, versioned_id: str) -> bytes:
+    """Stream arXiv PDF bytes over HTTPS with redirect validation and size caps."""
+    try:
+        with (
+            httpx.Client(
+                timeout=HTTP_TIMEOUT_SECONDS,
+                follow_redirects=True,
+                event_hooks={"request": [_validate_request_hook]},
+            ) as http_client,
+            http_client.stream("GET", pdf_url) as response,
+        ):
+            _validate_arxiv_http_url(response.url)
+            response.raise_for_status()
+
+            content_length = response.headers.get("content-length")
+            if content_length is not None and content_length.strip().isdigit():
+                declared_size = int(content_length.strip())
+                if declared_size > MAX_UPLOAD_BYTES:
+                    raise ValueError(
+                        f"arXiv PDF size ({declared_size} bytes) exceeds limit "
+                        f"of {MAX_UPLOAD_MB} MB."
+                    )
+
+            buffer = bytearray()
+            for chunk in response.iter_bytes():
+                buffer.extend(chunk)
+                if len(buffer) > MAX_UPLOAD_BYTES:
+                    raise ValueError(
+                        f"arXiv PDF download exceeded limit of {MAX_UPLOAD_MB} MB."
+                    )
+            return bytes(buffer)
+    except httpx.TimeoutException as exc:
+        raise TimeoutError(
+            f"Timed out downloading arXiv PDF for {versioned_id} "
+            f"after {HTTP_TIMEOUT_SECONDS}s."
+        ) from exc
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code
+        if status_code == _HTTP_NOT_FOUND:
+            raise ValueError(
+                f"arXiv PDF not found for identifier: {versioned_id}"
+            ) from exc
+        raise RuntimeError(
+            f"arXiv PDF download failed with HTTP {status_code}."
+        ) from exc
+    except httpx.RequestError as exc:
+        raise RuntimeError(
+            f"Network error downloading arXiv PDF for {versioned_id}."
+        ) from exc
+
+
 def fetch_arxiv_paper(raw_input: str) -> PaperPayload:
     """Validate arXiv ID/URL, fetch metadata and PDF server-side, and extract text."""
     canonical_id, requested_version = parse_arxiv_id(raw_input)
@@ -312,33 +503,43 @@ def fetch_arxiv_paper(raw_input: str) -> PaperPayload:
     )
     pdf_url = _ARXIV_PDF_URL_TEMPLATE.format(paper_id=versioned_id)
 
-    client = arxiv.Client()
-    search = arxiv.Search(id_list=[versioned_id], max_results=1)
-    results = list(client.results(search))
+    try:
+        client = arxiv.Client()
+        search = arxiv.Search(id_list=[versioned_id], max_results=1)
+        results = list(client.results(search))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to fetch arXiv metadata for {versioned_id}."
+        ) from exc
+
     if not results:
         raise ValueError(f"No arXiv paper found for identifier: {versioned_id}")
 
     paper = results[0]
-    _, resolved_version = parse_arxiv_id(paper.get_short_id())
+    try:
+        short_id = paper.get_short_id()
+        _, resolved_version = parse_arxiv_id(short_id)
+        title = " ".join(str(paper.title).split())
+        abstract = " ".join(str(paper.summary).split())
+        authors = [str(author.name) for author in paper.authors]
+        published = paper.published.strftime("%Y-%m-%d") if paper.published else ""
+    except Exception as exc:
+        raise ValueError(
+            f"Malformed metadata returned by arXiv API for {versioned_id}."
+        ) from exc
+
     arxiv_version = requested_version or resolved_version
-
-    with httpx.Client(
-        timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=True
-    ) as http_client:
-        response = http_client.get(pdf_url)
-        response.raise_for_status()
-        pdf_bytes = response.content
-
+    pdf_bytes = _download_arxiv_pdf(pdf_url, versioned_id)
     content_hash, extracted_text = _extract_and_hash_pdf(pdf_bytes)
 
     return {
         "arxiv_id": canonical_id,
         "arxiv_version": arxiv_version,
         "content_hash": content_hash,
-        "title": " ".join(paper.title.split()),
-        "authors": [author.name for author in paper.authors],
-        "published": paper.published.strftime("%Y-%m-%d") if paper.published else "",
-        "abstract": " ".join(paper.summary.split()),
+        "title": title,
+        "authors": authors,
+        "published": published,
+        "abstract": abstract,
         "extracted_text": extracted_text,
     }
 

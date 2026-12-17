@@ -30,10 +30,12 @@ class EdgeRelation(StrEnum):
 class PaperNode(BaseModel):
     """A single grounded concept extracted from a research paper."""
 
-    id: str = Field(..., description="Unique snake_case identifier")
-    label: str = Field(..., description="Concise display title (2-5 words)")
+    id: str = Field(..., min_length=1, description="Unique snake_case identifier")
+    label: str = Field(
+        ..., min_length=1, description="Concise display title (2-5 words)"
+    )
     type: NodeType
-    summary: str = Field(..., description="1-2 sentence explanation")
+    summary: str = Field(..., min_length=1, description="1-2 sentence explanation")
     latex: str | None = Field(
         default=None, description="Key LaTeX equation without $$ wrappers"
     )
@@ -41,7 +43,9 @@ class PaperNode(BaseModel):
         default=None, description="Brief verbatim quote or section reference"
     )
     page_number: int | None = Field(
-        default=None, description="1-indexed PDF page where this concept appears"
+        default=None,
+        ge=1,
+        description="1-indexed PDF page where this concept appears",
     )
     quote_verified: bool = Field(
         default=False,
@@ -55,10 +59,10 @@ class PaperNode(BaseModel):
 class PaperEdge(BaseModel):
     """A directed relationship between two PaperNode instances."""
 
-    source: str = Field(..., description="Valid PaperNode.id")
-    target: str = Field(..., description="Valid PaperNode.id")
+    source: str = Field(..., min_length=1, description="Valid PaperNode.id")
+    target: str = Field(..., min_length=1, description="Valid PaperNode.id")
     relation: EdgeRelation
-    label: str = Field(..., description="Concise 1-3 word label")
+    label: str = Field(..., min_length=1, description="Concise 1-3 word label")
 
 
 class PaperGraph(BaseModel):
@@ -66,12 +70,15 @@ class PaperGraph(BaseModel):
 
     arxiv_id: str = Field(
         ...,
+        min_length=1,
         description="Canonical arXiv ID or SHA-256 short hash for uploaded PDFs",
     )
     arxiv_version: str | None = Field(
         default=None, description="e.g. 'v7' or 'upload' for direct PDFs"
     )
-    content_hash: str = Field(..., description="SHA-256 hex digest of PDF bytes")
+    content_hash: str = Field(
+        ..., min_length=1, description="SHA-256 hex digest of PDF bytes"
+    )
     title: str
     authors: list[str]
     published: str
