@@ -148,6 +148,80 @@ def _sort_page_blocks(blocks: list[_TextBlock], page_width: float) -> list[_Text
     return ordered
 
 
+def _line_text(line: dict) -> str:
+    """Concatenate span texts within a PyMuPDF dict line."""
+    return "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+
+
+def _group_contiguous_lines(lines: list[tuple[float, float, float, float, str]]) -> list[_TextBlock]:
+    """Group vertically contiguous lines into _TextBlock instances."""
+    if not lines:
+        return []
+
+    sorted_lines = sorted(lines, key=lambda item: (item[1], item[0]))
+    blocks: list[_TextBlock] = []
+    cur_x0, cur_y0, cur_x1, cur_y1, first_text = sorted_lines[0]
+    cur_texts = [first_text]
+
+    for lx0, ly0, lx1, ly1, text in sorted_lines[1:]:
+        line_height = max(cur_y1 - cur_y0 if len(cur_texts) == 1 else (ly1 - ly0), 10.0)
+        if ly0 - cur_y1 > 1.5 * line_height:
+            blocks.append(_TextBlock(cur_x0, cur_y0, cur_x1, cur_y1, "\n".join(cur_texts)))
+            cur_x0, cur_y0, cur_x1, cur_y1 = lx0, ly0, lx1, ly1
+            cur_texts = [text]
+        else:
+            cur_x0 = min(cur_x0, lx0)
+            cur_y0 = min(cur_y0, ly0)
+            cur_x1 = max(cur_x1, lx1)
+            cur_y1 = max(cur_y1, ly1)
+            cur_texts.append(text)
+
+    blocks.append(_TextBlock(cur_x0, cur_y0, cur_x1, cur_y1, "\n".join(cur_texts)))
+    return blocks
+
+
+def _extract_page_text_blocks(page: fitz.Page) -> list[_TextBlock]:
+    """Extract text blocks from a page, splitting blocks merged across column gutters."""
+    page_width = float(page.rect.width)
+    midpoint = page_width / 2.0
+    width_cutoff = _FULL_WIDTH_THRESHOLD * page_width
+    text_blocks: list[_TextBlock] = []
+
+    for raw_block in page.get_text("dict").get("blocks", []):
+        if raw_block.get("type") != 0:
+            continue
+
+        parsed_lines: list[tuple[float, float, float, float, str]] = []
+        for line in raw_block.get("lines", []):
+            text = _line_text(line)
+            if not text:
+                continue
+            lx0, ly0, lx1, ly1 = (float(v) for v in line["bbox"])
+            parsed_lines.append((lx0, ly0, lx1, ly1, text))
+
+        if not parsed_lines:
+            continue
+
+        bx0, by0, bx1, by1 = (float(v) for v in raw_block["bbox"])
+        block_width = bx1 - bx0
+        crosses_midpoint = any(lx0 < midpoint < lx1 for lx0, _, lx1, _, _ in parsed_lines)
+
+        # If PyMuPDF merged left/right column lines into a wide block without any line
+        # spanning the center gutter, split lines by column side before sorting.
+        if page_width > 0 and block_width > width_cutoff and not crosses_midpoint:
+            left_lines = [ln for ln in parsed_lines if (ln[0] + ln[2]) / 2.0 < midpoint]
+            right_lines = [ln for ln in parsed_lines if (ln[0] + ln[2]) / 2.0 >= midpoint]
+            if left_lines and right_lines:
+                text_blocks.extend(_group_contiguous_lines(left_lines))
+                text_blocks.extend(_group_contiguous_lines(right_lines))
+                continue
+
+        joined = "\n".join(item[4] for item in parsed_lines)
+        text_blocks.append(_TextBlock(x0=bx0, y0=by0, x1=bx1, y1=by1, text=joined))
+
+    return text_blocks
+
+
 def extract_text_column_safe(pdf_bytes: bytes) -> str:
     """Extract text in memory with full-width-aware column sorting and [[PAGE N]] markers."""
     validate_pdf_bytes(pdf_bytes)
@@ -163,24 +237,7 @@ def extract_text_column_safe(pdf_bytes: bytes) -> str:
 
         page_chunks: list[str] = []
         for page_index, page in enumerate(doc, start=1):
-            raw_blocks = page.get_text("blocks")
-            text_blocks: list[_TextBlock] = []
-            for raw in raw_blocks:
-                x0, y0, x1, y1, text, _block_no, block_type = raw[:7]
-                if block_type != 0:
-                    continue
-                cleaned_text = text.strip()
-                if cleaned_text:
-                    text_blocks.append(
-                        _TextBlock(
-                            x0=float(x0),
-                            y0=float(y0),
-                            x1=float(x1),
-                            y1=float(y1),
-                            text=cleaned_text,
-                        )
-                    )
-
+            text_blocks = _extract_page_text_blocks(page)
             ordered_blocks = _sort_page_blocks(text_blocks, float(page.rect.width))
             body = "\n\n".join(block.text for block in ordered_blocks)
             if body:
