@@ -2,7 +2,7 @@
 
 Interactive AI research paper synthesizer that turns **arXiv PDFs** into structured, explorable knowledge graphs using **FastAPI**, **Next.js**, **React Flow**, and **Gemini**.
 
-> **Status:** Active Development (Phase 1 — Backend Core)
+> **Status:** Active Development (Week 1 Complete — Backend Foundations, Hardened Extractor & Test Suite)
 
 ---
 
@@ -70,6 +70,8 @@ papergraph/
 │   │   └── graph_builder.py     # Gemini structured output & edge sanitizer
 │   ├── tests/                   # pytest unit tests
 │   ├── .env.example
+│   ├── pyproject.toml           # Ruff & pytest configuration
+│   ├── requirements-dev.txt     # Dev-only dependencies (ruff)
 │   └── requirements.txt
 ├── frontend/
 │   ├── src/
@@ -140,15 +142,25 @@ Open `http://localhost:3000` in your browser.
 
 ---
 
-## Running Tests
+## Development
 
-**Backend:**
+Runtime dependencies live in `backend/requirements.txt`; development tooling (`ruff`) is separated into `backend/requirements-dev.txt`:
+
 ```powershell
 cd backend
-pytest
+.\.venv\Scripts\python -m pip install -r requirements-dev.txt
 ```
 
-**Frontend:**
+Verify the backend test suite, linter, and formatter:
+
+```powershell
+cd backend
+.\.venv\Scripts\pytest -v
+.\.venv\Scripts\ruff check .
+.\.venv\Scripts\ruff format --check .
+```
+
+**Frontend *(Phase 2)*:**
 ```powershell
 cd frontend
 npx tsc --noEmit
@@ -160,7 +172,8 @@ npm run build
 ## Roadmap
 
 - [x] Project architecture, `PROJECT_PLAN.md`, and `AGENTS.md`
-- [ ] **Phase 1:** FastAPI backend, in-memory PDF extraction, Gemini structured outputs, SQLite cache & unit tests
+- [x] **Week 1:** Backend scaffolding, hardened column-safe PDF extractor, SSRF/streaming defenses, Pydantic v2 schemas & unit tests
+- [ ] **Phase 1 (Week 2):** Gemini structured outputs, quote verification, SQLite WAL cache & FastAPI routes
 - [ ] **Phase 2:** Next.js frontend, React Flow canvas, `dagre` auto-layout, custom nodes & KaTeX inspector
 - [ ] **Phase 3:** Mermaid.js / Markdown export, history drawer & Multi-Paper Lineage comparison
 - [ ] **Phase 4:** Docker Compose setup, demo GIF & open-source release
