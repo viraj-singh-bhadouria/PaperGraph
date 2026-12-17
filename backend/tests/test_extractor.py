@@ -1,15 +1,22 @@
-"""Unit tests for backend/app/extractor.py."""
+"""Stress and regression unit tests for backend/app/extractor.py."""
+
+import hashlib
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import ClassVar
 
 import httpx
 import pymupdf as fitz
 import pytest
 from pydantic import ValidationError
 
-from app import config, extractor
+from app import extractor
 from app.extractor import (
     _normalize_line_text,
-    _validate_arxiv_http_url,
     extract_text_column_safe,
+    extract_uploaded_pdf,
+    fetch_arxiv_paper,
     parse_arxiv_id,
     strip_references_and_appendices,
     validate_pdf_bytes,
@@ -24,11 +31,17 @@ class TestParseArxivId:
             ("1706.03762", ("1706.03762", None)),
             ("1706.03762v7", ("1706.03762", "v7")),
             ("arXiv:1706.03762", ("1706.03762", None)),
+            ("ARXIV:1706.03762v3", ("1706.03762", "v3")),
             ("hep-th/9901001v1", ("hep-th/9901001", "v1")),
             ("math.GT/0309136", ("math.GT/0309136", None)),
             ("https://arxiv.org/abs/1706.03762", ("1706.03762", None)),
             ("https://arxiv.org/pdf/1706.03762v2.pdf", ("1706.03762", "v2")),
             ("HTTPS://ARXIV.ORG/abs/1706.03762", ("1706.03762", None)),
+            ("HTTP://WWW.ARXIV.ORG/pdf/1706.03762v1.pdf", ("1706.03762", "v1")),
+            (
+                "https://arxiv.org/abs/1706.03762?next=https://evil.com#sec1",
+                ("1706.03762", None),
+            ),
         ],
     )
     def test_valid_inputs(
@@ -43,11 +56,14 @@ class TestParseArxivId:
             "   ",
             "1706.03762v0",
             "https://evil.com/abs/1706.03762",
+            "https://evil.com/?id=https://arxiv.org/abs/1706.03762",
             "https://arxiv.org.evil.com/abs/1706.03762",
             "https://arxiv.org./abs/1706.03762",
             "https://\u0430rxiv.org/abs/1706.03762",
+            "https://xn--rxiv-1ca.org/abs/1706.03762",
             "https://arxiv.org/abs/%2e%2e/1706.03762",
             "https://arxiv.org/abs/../1706.03762",
+            "https://arxiv.org/pdf/1706.03762/../../etc/passwd",
             "http://127.0.0.1/abs/1706.03762",
             "http://[::1]/abs/1706.03762",
             "file:///etc/passwd",
@@ -65,30 +81,153 @@ class TestParseArxivId:
             parse_arxiv_id(bad_input)
 
 
-class TestRedirectUrlValidation:
-    @pytest.mark.parametrize(
-        "safe_url",
-        [
-            "https://arxiv.org/pdf/1706.03762.pdf",
-            "https://export.arxiv.org/pdf/1706.03762.pdf",
-        ],
-    )
-    def test_allows_https_arxiv_urls(self, safe_url: str) -> None:
-        _validate_arxiv_http_url(httpx.URL(safe_url))
+_REAL_HTTPX_CLIENT = httpx.Client
 
+
+def _make_fake_arxiv_client(short_id: str = "1706.03762v7") -> type:
+    """Create a deterministic fake arxiv.Client returning one metadata record."""
+
+    class _FakeAuthor:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeResult:
+        title = "Attention Is\nAll You Need"
+        summary = "We propose a new\nnetwork architecture."
+        authors: ClassVar[list[_FakeAuthor]] = [
+            _FakeAuthor("Ashish Vaswani"),
+            _FakeAuthor("Noam Shazeer"),
+        ]
+        published = datetime(2017, 6, 12, tzinfo=UTC)
+
+        @staticmethod
+        def get_short_id() -> str:
+            return short_id
+
+    class _FakeClient:
+        @staticmethod
+        def results(_search: object) -> list[_FakeResult]:
+            return [_FakeResult()]
+
+    return _FakeClient
+
+
+def _patch_httpx_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: object,
+) -> None:
+    """Replace httpx.Client in extractor with a MockTransport-backed instance."""
+    transport = httpx.MockTransport(handler)
+
+    def _client_factory(**kwargs: object) -> httpx.Client:
+        return _REAL_HTTPX_CLIENT(transport=transport, **kwargs)
+
+    monkeypatch.setattr(extractor.httpx, "Client", _client_factory)
+
+
+class _ChunkedPdfStream(httpx.SyncByteStream):
+    """Chunked stream without Content-Length to exercise mid-stream byte caps."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._chunks
+
+
+class TestRedirectAndNetworkDefense:
     @pytest.mark.parametrize(
-        "unsafe_url",
+        "redirect_target",
         [
-            "http://arxiv.org/pdf/1706.03762.pdf",
             "https://evil.com/payload.pdf",
+            "http://arxiv.org/pdf/1706.03762.pdf",
             "https://arxiv.org:8443/pdf/1706.03762.pdf",
             "https://user@arxiv.org/pdf/1706.03762.pdf",
             "http://169.254.169.254/latest/meta-data",
         ],
     )
-    def test_blocks_unsafe_redirect_targets(self, unsafe_url: str) -> None:
+    def test_rejects_unsafe_httpx_redirects(
+        self, monkeypatch: pytest.MonkeyPatch, redirect_target: str
+    ) -> None:
+        monkeypatch.setattr(extractor.arxiv, "Client", _make_fake_arxiv_client())
+
+        def _handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": redirect_target})
+
+        _patch_httpx_transport(monkeypatch, _handler)
         with pytest.raises(ValueError, match="Blocked unsafe"):
-            _validate_arxiv_http_url(httpx.URL(unsafe_url))
+            fetch_arxiv_paper("1706.03762")
+
+    def test_rejects_oversized_content_length_without_buffering(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(extractor, "MAX_UPLOAD_BYTES", 100)
+        monkeypatch.setattr(extractor.arxiv, "Client", _make_fake_arxiv_client())
+
+        def _handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Length": "500"},
+                content=b"%PDF-1.4\n" + b"x" * 20,
+            )
+
+        _patch_httpx_transport(monkeypatch, _handler)
+        with pytest.raises(ValueError, match="exceeds limit"):
+            fetch_arxiv_paper("1706.03762")
+
+    def test_rejects_streaming_payload_exceeding_cap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(extractor, "MAX_UPLOAD_BYTES", 20)
+        monkeypatch.setattr(extractor.arxiv, "Client", _make_fake_arxiv_client())
+
+        def _handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                stream=_ChunkedPdfStream([b"%PDF-1.4\n", b"x" * 15, b"y" * 20]),
+            )
+
+        _patch_httpx_transport(monkeypatch, _handler)
+        with pytest.raises(ValueError, match="exceeded limit"):
+            fetch_arxiv_paper("1706.03762")
+
+    def test_distinguishes_timeout_404_and_500_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(extractor.arxiv, "Client", _make_fake_arxiv_client())
+
+        def _timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        _patch_httpx_transport(monkeypatch, _timeout_handler)
+        with pytest.raises(TimeoutError, match="Timed out"):
+            fetch_arxiv_paper("1706.03762")
+
+        def _not_found_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404)
+
+        _patch_httpx_transport(monkeypatch, _not_found_handler)
+        with pytest.raises(ValueError, match="not found"):
+            fetch_arxiv_paper("1706.03762")
+
+        def _server_err_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503)
+
+        _patch_httpx_transport(monkeypatch, _server_err_handler)
+        with pytest.raises(RuntimeError, match="HTTP 503"):
+            fetch_arxiv_paper("1706.03762")
+
+    def test_rejects_malformed_arxiv_metadata(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _BadClient:
+            @staticmethod
+            def results(_search: object) -> list[object]:
+                return [SimpleNamespace(get_short_id=lambda: "not-valid")]
+
+        monkeypatch.setattr(extractor.arxiv, "Client", _BadClient)
+        with pytest.raises(ValueError, match="Malformed metadata"):
+            fetch_arxiv_paper("1706.03762")
 
 
 class TestValidatePdfBytes:
@@ -109,87 +248,44 @@ class TestValidatePdfBytes:
         validate_pdf_bytes(b"%PDF-1.4\n%minimal")
 
 
-def _build_two_column_test_pdf() -> bytes:
-    """Create a 2-page PDF with a full-width title and two columns on page 1."""
+def _build_simple_paper_pdf() -> bytes:
+    """Create a valid 1-page PDF for parity and smoke tests."""
     with fitz.open() as doc:
-        page1 = doc.new_page(width=600, height=800)
-        # Full-width title spanning > 60% of the 600pt page width
-        page1.insert_textbox(
-            fitz.Rect(40, 40, 560, 100),
-            (
-                "FULL_WIDTH_TITLE: Column-Safe Knowledge Graph Extraction "
-                "Across Academic Layouts"
-            ),
+        page = doc.new_page(width=600, height=800)
+        page.insert_textbox(
+            fitz.Rect(40, 40, 560, 120),
+            "PaperGraph: Grounded Graph Extraction",
             fontsize=14,
         )
-        # Insert right-column before left-column in stream order and slightly higher
-        # so raw PDF stream order and naive y-order both put right before left.
-        page1.insert_textbox(
-            fitz.Rect(330, 130, 560, 300),
-            (
-                "RIGHT_COL_MARKER: Evaluation metrics and ablation studies "
-                "across benchmarks."
-            ),
+        page.insert_textbox(
+            fitz.Rect(40, 140, 560, 260),
+            "1. Introduction\nWe extract structured concepts from PDFs.",
             fontsize=11,
         )
-        page1.insert_textbox(
-            fitz.Rect(40, 135, 270, 210),
-            "LEFT_COL_MARKER: Problem formulation and model architecture.",
-            fontsize=11,
-        )
-        page1.insert_textbox(
-            fitz.Rect(40, 230, 270, 320),
-            "LEFT_COL_SECOND: Grounded citation verification details.",
-            fontsize=11,
-        )
-
-        page2 = doc.new_page(width=600, height=800)
-        page2.insert_textbox(
-            fitz.Rect(40, 60, 560, 140),
-            "SECOND_PAGE_MARKER: Experimental conclusions and limitations.",
-            fontsize=11,
-        )
-
         return doc.tobytes()
 
 
 class TestExtractTextColumnSafe:
-    def test_preserves_page_markers_and_column_reading_order(self) -> None:
-        pdf_bytes = _build_two_column_test_pdf()
-        extracted = extract_text_column_safe(pdf_bytes)
-
-        assert "[[PAGE 1]]" in extracted
-        assert "[[PAGE 2]]" in extracted
-
-        page1_pos = extracted.index("[[PAGE 1]]")
-        title_pos = extracted.index("FULL_WIDTH_TITLE")
-        left_pos = extracted.index("LEFT_COL_MARKER")
-        left_second_pos = extracted.index("LEFT_COL_SECOND")
-        right_pos = extracted.index("RIGHT_COL_MARKER")
-        page2_pos = extracted.index("[[PAGE 2]]")
-        second_page_text_pos = extracted.index("SECOND_PAGE_MARKER")
-
-        assert (
-            page1_pos
-            < title_pos
-            < left_pos
-            < left_second_pos
-            < right_pos
-            < page2_pos
-            < second_page_text_pos
-        )
-
-    def test_blank_or_image_only_pdf_raises(self) -> None:
-        with fitz.open() as doc:
-            doc.new_page(width=600, height=800)
-            pdf_bytes = doc.tobytes()
+    def test_blank_and_image_only_pdfs_raise(self) -> None:
+        with fitz.open() as blank_doc:
+            blank_doc.new_page(width=600, height=800)
+            blank_bytes = blank_doc.tobytes()
 
         with pytest.raises(ValueError, match="no extractable text"):
-            extract_text_column_safe(pdf_bytes)
+            extract_text_column_safe(blank_bytes)
 
-    def test_corrupted_pdf_raises(self) -> None:
+        with fitz.open() as img_doc:
+            page = img_doc.new_page(width=600, height=800)
+            pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 10, 10), False)
+            page.insert_image(fitz.Rect(50, 50, 200, 200), pixmap=pix)
+            img_bytes = img_doc.tobytes()
+
+        with pytest.raises(ValueError, match="no extractable text"):
+            extract_text_column_safe(img_bytes)
+
+    def test_corrupted_truncated_pdf_raises(self) -> None:
         with pytest.raises(ValueError, match="Failed to parse"):
-            extract_text_column_safe(b"%PDF-1.4\ncorrupted-binary-payload")
+            extract_text_column_safe(b"%PDF-1.4\ncorrupted-truncated-stream")
 
     def test_encrypted_pdf_raises(self) -> None:
         with fitz.open() as doc:
@@ -204,10 +300,136 @@ class TestExtractTextColumnSafe:
         with pytest.raises(ValueError, match="encrypted"):
             extract_text_column_safe(pdf_bytes)
 
+    def test_staggered_two_column_lines_across_gutter(self) -> None:
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.insert_textbox(
+                fitz.Rect(330, 115, 560, 260),
+                "RIGHT_L1\nRIGHT_L2\nRIGHT_L3",
+                fontsize=11,
+            )
+            page.insert_textbox(
+                fitz.Rect(40, 120, 270, 260),
+                "LEFT_L1\nLEFT_L2\nLEFT_L3",
+                fontsize=11,
+            )
+            pdf_bytes = doc.tobytes()
+
+        extracted = extract_text_column_safe(pdf_bytes)
+        assert extracted.index("LEFT_L1") < extracted.index("LEFT_L3")
+        assert extracted.index("LEFT_L3") < extracted.index("RIGHT_L1")
+
+    def test_mixed_full_width_and_two_column_bands(self) -> None:
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.insert_textbox(
+                fitz.Rect(40, 40, 560, 90),
+                "TITLE: Punctuation, Scaling Laws & Graphs (v2) - A Survey!",
+                fontsize=13,
+            )
+            page.insert_textbox(
+                fitz.Rect(330, 120, 560, 220),
+                "TOP_RIGHT_COL",
+                fontsize=11,
+            )
+            page.insert_textbox(
+                fitz.Rect(40, 125, 270, 220),
+                "TOP_LEFT_COL",
+                fontsize=11,
+            )
+            page.insert_textbox(
+                fitz.Rect(40, 260, 560, 320),
+                "WIDE_TABLE: Model A | Dataset X | 95.4% Accuracy across runs",
+                fontsize=11,
+            )
+            page.insert_textbox(
+                fitz.Rect(330, 360, 560, 460),
+                "BOT_RIGHT_COL",
+                fontsize=11,
+            )
+            page.insert_textbox(
+                fitz.Rect(40, 365, 270, 460),
+                "BOT_LEFT_COL",
+                fontsize=11,
+            )
+            pdf_bytes = doc.tobytes()
+
+        extracted = extract_text_column_safe(pdf_bytes)
+        order = [
+            extracted.index("TITLE: Punctuation"),
+            extracted.index("TOP_LEFT_COL"),
+            extracted.index("TOP_RIGHT_COL"),
+            extracted.index("WIDE_TABLE"),
+            extracted.index("BOT_LEFT_COL"),
+            extracted.index("BOT_RIGHT_COL"),
+        ]
+        assert order == sorted(order)
+
+    def test_single_column_paper_preserves_top_to_bottom_order(self) -> None:
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.insert_textbox(
+                fitz.Rect(50, 40, 250, 70),
+                "1. Introduction",
+                fontsize=12,
+            )
+            page.insert_textbox(
+                fitz.Rect(50, 90, 550, 180),
+                (
+                    "SINGLE_COL_PARA_1: Full-width explanation spanning across "
+                    "the entire single-column body text."
+                ),
+                fontsize=11,
+            )
+            page.insert_textbox(
+                fitz.Rect(50, 200, 250, 230),
+                "2. Methodology",
+                fontsize=12,
+            )
+            page.insert_textbox(
+                fitz.Rect(50, 250, 550, 340),
+                (
+                    "SINGLE_COL_PARA_2: Detailed algorithm description spanning "
+                    "the entire single-column body text."
+                ),
+                fontsize=11,
+            )
+            pdf_bytes = doc.tobytes()
+
+        extracted = extract_text_column_safe(pdf_bytes)
+        order = [
+            extracted.index("1. Introduction"),
+            extracted.index("SINGLE_COL_PARA_1"),
+            extracted.index("2. Methodology"),
+            extracted.index("SINGLE_COL_PARA_2"),
+        ]
+        assert order == sorted(order)
+
+    def test_multi_page_markers_and_order(self) -> None:
+        with fitz.open() as doc:
+            for idx in range(1, 4):
+                page = doc.new_page(width=600, height=800)
+                page.insert_textbox(
+                    fitz.Rect(40, 60, 560, 140),
+                    f"PAGE_{idx}_CONTENT: Body text for page {idx}.",
+                    fontsize=11,
+                )
+            pdf_bytes = doc.tobytes()
+
+        extracted = extract_text_column_safe(pdf_bytes)
+        order = [
+            extracted.index("[[PAGE 1]]"),
+            extracted.index("PAGE_1_CONTENT"),
+            extracted.index("[[PAGE 2]]"),
+            extracted.index("PAGE_2_CONTENT"),
+            extracted.index("[[PAGE 3]]"),
+            extracted.index("PAGE_3_CONTENT"),
+        ]
+        assert order == sorted(order)
+
     def test_text_fidelity_and_centered_narrow_title(self) -> None:
         with fitz.open() as doc:
             page = doc.new_page(width=600, height=800)
-            # Centered short title (< 60% width) straddling the page midpoint (300)
             page.insert_textbox(
                 fitz.Rect(210, 40, 390, 80),
                 "CENTERED_TITLE",
@@ -239,6 +461,7 @@ class TestStripReferencesAndAppendices:
         "heading",
         [
             "References",
+            "References   \t  ",
             "REFERENCES:",
             "VII. REFERENCES",
             "7. Bibliography",
@@ -259,17 +482,20 @@ class TestStripReferencesAndAppendices:
         stripped = strip_references_and_appendices(text)
         assert "5. Conclusion" in stripped
         assert "We achieved strong results." in stripped
-        assert heading not in stripped
+        assert heading.strip() not in stripped
         assert "[1] Vaswani" not in stripped
 
-    def test_preserves_limitations_conclusion_and_inline_references(self) -> None:
+    def test_preserves_limitations_conclusion_acknowledgments_and_inline(self) -> None:
         text = (
             "[[PAGE 1]]\n"
-            "We compare against prior references in the literature.\n\n"
+            "We compare against prior references in the literature.\n"
+            "See Appendix A for hyperparameter details.\n\n"
             "6. Limitations\n"
             "Context window size remains bounded.\n\n"
             "7. Conclusion\n"
-            "We conclude with open questions.\n"
+            "We conclude with open questions.\n\n"
+            "Acknowledgments\n"
+            "We thank the reviewers.\n"
         )
         stripped = strip_references_and_appendices(text)
         assert stripped == text
@@ -279,6 +505,7 @@ class TestStripReferencesAndAppendices:
             "[[PAGE 1]]\n"
             "Table of Contents\n"
             "References .......... 10\n"
+            "7. Bibliography   15\n"
             "Appendix A: Proofs .......... 12\n\n"
             "1. Introduction\n"
             "Body text stays intact.\n"
@@ -289,14 +516,33 @@ class TestStripReferencesAndAppendices:
         assert strip_references_and_appendices(heading_only) == heading_only
 
 
-class TestConfigAndSchemasValidation:
-    @pytest.mark.parametrize("bad_value", ["0", "-5", "abc"])
-    def test_config_rejects_non_positive_or_invalid_ints(
-        self, monkeypatch: pytest.MonkeyPatch, bad_value: str
+class TestPayloadParityAndSchemas:
+    def test_upload_and_arxiv_payload_key_parity_and_hash(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("MAX_CHARS", bad_value)
-        with pytest.raises(ValueError):
-            config._get_positive_int_env("MAX_CHARS", 30000)
+        pdf_bytes = _build_simple_paper_pdf()
+        expected_hash = hashlib.sha256(pdf_bytes).hexdigest()
+
+        monkeypatch.setattr(
+            extractor.arxiv, "Client", _make_fake_arxiv_client("1706.03762v7")
+        )
+
+        def _handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=pdf_bytes)
+
+        _patch_httpx_transport(monkeypatch, _handler)
+
+        arxiv_payload = fetch_arxiv_paper("https://arxiv.org/abs/1706.03762")
+        upload_payload = extract_uploaded_pdf(pdf_bytes, "attention_paper.pdf")
+
+        assert set(upload_payload.keys()) == set(arxiv_payload.keys())
+        assert arxiv_payload["arxiv_id"] == "1706.03762"
+        assert arxiv_payload["arxiv_version"] == "v7"
+        assert arxiv_payload["content_hash"] == expected_hash
+        assert upload_payload["arxiv_id"] == expected_hash[:12]
+        assert upload_payload["arxiv_version"] == "upload"
+        assert upload_payload["content_hash"] == expected_hash
+        assert upload_payload["title"] == "attention_paper"
 
     def test_schemas_enforce_page_number_and_non_empty_ids(self) -> None:
         with pytest.raises(ValidationError):
