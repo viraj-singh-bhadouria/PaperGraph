@@ -1,11 +1,11 @@
 """Pydantic v2 data contracts for PaperGraph."""
 
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
 
-class NodeType(str, Enum):
+class NodeType(StrEnum):
     """Supported semantic node categories in a paper knowledge graph."""
 
     PROBLEM = "problem"
@@ -16,7 +16,7 @@ class NodeType(str, Enum):
     EQUATION = "equation"
 
 
-class EdgeRelation(str, Enum):
+class EdgeRelation(StrEnum):
     """Supported directed relationship types between paper nodes."""
 
     USES = "uses"
@@ -34,12 +34,21 @@ class PaperNode(BaseModel):
     label: str = Field(..., description="Concise display title (2-5 words)")
     type: NodeType
     summary: str = Field(..., description="1-2 sentence explanation")
-    latex: str | None = Field(default=None, description="Key LaTeX equation without $$ wrappers")
-    source_quote: str | None = Field(default=None, description="Brief verbatim quote or section reference")
-    page_number: int | None = Field(default=None, description="1-indexed PDF page where this concept appears")
+    latex: str | None = Field(
+        default=None, description="Key LaTeX equation without $$ wrappers"
+    )
+    source_quote: str | None = Field(
+        default=None, description="Brief verbatim quote or section reference"
+    )
+    page_number: int | None = Field(
+        default=None, description="1-indexed PDF page where this concept appears"
+    )
     quote_verified: bool = Field(
         default=False,
-        description="Set server-side via normalized substring/overlap check against extracted PDF text",
+        description=(
+            "Set server-side via normalized substring/overlap check "
+            "against extracted PDF text"
+        ),
     )
 
 
@@ -55,8 +64,13 @@ class PaperEdge(BaseModel):
 class PaperGraph(BaseModel):
     """Complete knowledge graph and metadata for an analyzed research paper."""
 
-    arxiv_id: str = Field(..., description="Canonical arXiv ID or SHA-256 short hash for uploaded PDFs")
-    arxiv_version: str | None = Field(default=None, description="e.g. 'v7' or 'upload' for direct PDFs")
+    arxiv_id: str = Field(
+        ...,
+        description="Canonical arXiv ID or SHA-256 short hash for uploaded PDFs",
+    )
+    arxiv_version: str | None = Field(
+        default=None, description="e.g. 'v7' or 'upload' for direct PDFs"
+    )
     content_hash: str = Field(..., description="SHA-256 hex digest of PDF bytes")
     title: str
     authors: list[str]

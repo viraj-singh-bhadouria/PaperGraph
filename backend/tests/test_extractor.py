@@ -1,14 +1,7 @@
 """Unit tests for backend/app/extractor.py."""
 
-from pathlib import Path
-import sys
-
 import pymupdf as fitz
 import pytest
-
-_BACKEND_DIR = Path(__file__).resolve().parent.parent
-if str(_BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(_BACKEND_DIR))
 
 from app import extractor
 from app.extractor import (
@@ -76,20 +69,26 @@ class TestValidatePdfBytes:
 
 
 def _build_two_column_test_pdf() -> bytes:
-    """Create a 2-page in-memory PDF with a full-width title and two columns on page 1."""
+    """Create a 2-page PDF with a full-width title and two columns on page 1."""
     with fitz.open() as doc:
         page1 = doc.new_page(width=600, height=800)
         # Full-width title spanning > 60% of the 600pt page width
         page1.insert_textbox(
             fitz.Rect(40, 40, 560, 100),
-            "FULL_WIDTH_TITLE: Column-Safe Knowledge Graph Extraction Across Academic Layouts",
+            (
+                "FULL_WIDTH_TITLE: Column-Safe Knowledge Graph Extraction "
+                "Across Academic Layouts"
+            ),
             fontsize=14,
         )
         # Insert right-column before left-column in stream order and slightly higher
         # so raw PDF stream order and naive y-order both put right before left.
         page1.insert_textbox(
             fitz.Rect(330, 130, 560, 300),
-            "RIGHT_COL_MARKER: Evaluation metrics and ablation studies across benchmarks.",
+            (
+                "RIGHT_COL_MARKER: Evaluation metrics and ablation studies "
+                "across benchmarks."
+            ),
             fontsize=11,
         )
         page1.insert_textbox(
