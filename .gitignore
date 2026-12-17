@@ -10,6 +10,9 @@
 *.env
 !.env.example
 !.env.local.example
+*.pem
+*.key
+secrets.*
 
 # ==========================================
 # Python & FastAPI (Backend)
@@ -25,7 +28,7 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+/backend/lib/
 lib64/
 parts/
 sdist/
@@ -90,6 +93,8 @@ next-env.d.ts
 *.tsbuildinfo
 
 # Logs
+*.log
+output.txt
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
