@@ -100,6 +100,11 @@ class TestArxivEndpoint:
             assert graph == built_graph
             calls.append("set_cache")
 
+        def _fake_get_by_id(*_args: Any) -> PaperGraph | None:
+            calls.append("get_by_id")
+            return None
+
+        monkeypatch.setattr(main, "get_cached_graph_by_id", _fake_get_by_id)
         monkeypatch.setattr(main, "fetch_arxiv_paper", _fake_fetch)
         monkeypatch.setattr(main, "get_cached_graph", _fake_get_cached)
         monkeypatch.setattr(main, "build_paper_graph", _fake_build)
@@ -111,13 +116,37 @@ class TestArxivEndpoint:
         )
         assert response.status_code == 200  # noqa: PLR2004
         assert PaperGraph.model_validate(response.json()) == built_graph
-        assert calls == ["fetch", "get_cache", "build", "set_cache"]
+        assert calls == ["get_by_id", "fetch", "get_cache", "build", "set_cache"]
+
+    def test_pre_download_cache_hit_skips_fetch_and_build(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cached_graph = _sample_graph(title="Cached Attention")
+
+        monkeypatch.setattr(main, "get_cached_graph_by_id", lambda *_args: cached_graph)
+
+        def _unexpected_fetch(_raw: str) -> dict[str, Any]:
+            raise AssertionError("fetch_arxiv_paper should not run on cache hit")
+
+        def _unexpected_build(_data: dict[str, Any]) -> PaperGraph:
+            raise AssertionError("build_paper_graph should not run on cache hit")
+
+        monkeypatch.setattr(main, "fetch_arxiv_paper", _unexpected_fetch)
+        monkeypatch.setattr(main, "build_paper_graph", _unexpected_build)
+
+        response = client.post(
+            "/api/paper/arxiv",
+            json={"arxiv_input": "1706.03762"},
+        )
+        assert response.status_code == 200  # noqa: PLR2004
+        assert response.json()["title"] == "Cached Attention"
 
     def test_cache_hit_skips_build(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         cached_graph = _sample_graph(title="Cached Attention")
 
+        monkeypatch.setattr(main, "get_cached_graph_by_id", lambda *_args: None)
         monkeypatch.setattr(main, "fetch_arxiv_paper", lambda _raw: _sample_payload())
         monkeypatch.setattr(main, "get_cached_graph", lambda *_args: cached_graph)
 
@@ -156,6 +185,27 @@ class TestArxivEndpoint:
         assert response.status_code == 200  # noqa: PLR2004
         assert response.json()["title"] == "Fresh Graph"
         assert cached_updates == [fresh_graph]
+
+    def test_zero_node_graph_returns_502_and_is_not_cached(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        empty_graph = _sample_graph().model_copy(update={"nodes": [], "edges": []})
+        monkeypatch.setattr(main, "get_cached_graph_by_id", lambda *_args: None)
+        monkeypatch.setattr(main, "fetch_arxiv_paper", lambda _raw: _sample_payload())
+        monkeypatch.setattr(main, "get_cached_graph", lambda *_args: None)
+        monkeypatch.setattr(main, "build_paper_graph", lambda _data: empty_graph)
+
+        def _unexpected_set(_graph: PaperGraph) -> None:
+            raise AssertionError("set_cached_graph must not persist a 0-node graph")
+
+        monkeypatch.setattr(main, "set_cached_graph", _unexpected_set)
+
+        response = client.post(
+            "/api/paper/arxiv",
+            json={"arxiv_input": "1706.03762"},
+        )
+        assert response.status_code == 502  # noqa: PLR2004
+        assert "0 nodes" in response.json()["detail"]
 
 
 class TestUploadEndpoint:
@@ -220,6 +270,7 @@ class TestErrorMappingMatrix:
             raise exc
 
         monkeypatch.setattr(main, "parse_arxiv_id", lambda raw: (raw, None))
+        monkeypatch.setattr(main, "get_cached_graph_by_id", lambda *_args: None)
         monkeypatch.setattr(main, "fetch_arxiv_paper", _raise_exc)
 
         response = client.post(

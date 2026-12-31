@@ -8,6 +8,7 @@ from app.cache import (
     count_cached_graphs,
     delete_cached_graph,
     get_cached_graph,
+    get_cached_graph_by_id,
     init_cache,
     set_cached_graph,
 )
@@ -106,3 +107,16 @@ def test_corrupt_cached_json_returns_none(tmp_path: Path) -> None:
         )
 
     assert get_cached_graph("1706.03762", "v7", "c" * 64, db_path) is None
+
+
+def test_get_cached_graph_by_id_lookup(tmp_path: Path) -> None:
+    db_path = tmp_path / "papergraph.db"
+    graph = _make_graph(
+        arxiv_id="1706.03762", arxiv_version="v7", content_hash="d" * 64
+    )
+    set_cached_graph(graph, db_path)
+
+    assert get_cached_graph_by_id("1706.03762", "v7", db_path) == graph
+    assert get_cached_graph_by_id("1706.03762", None, db_path) == graph
+    assert get_cached_graph_by_id("1706.03762", "v1", db_path) is None
+    assert get_cached_graph_by_id("9999.99999", None, db_path) is None

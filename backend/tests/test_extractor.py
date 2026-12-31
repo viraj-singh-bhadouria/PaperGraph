@@ -542,7 +542,84 @@ class TestPayloadParityAndSchemas:
         assert upload_payload["arxiv_id"] == expected_hash[:12]
         assert upload_payload["arxiv_version"] == "upload"
         assert upload_payload["content_hash"] == expected_hash
-        assert upload_payload["title"] == "attention_paper"
+        assert upload_payload["title"] == "PaperGraph: Grounded Graph Extraction"
+
+    def test_upload_title_resolution_priority(self) -> None:
+        # 1. Valid PDF metadata title wins over page-1 heading and filename
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.insert_textbox(
+                fitz.Rect(40, 40, 560, 100),
+                "Heading Title On Page One",
+                fontsize=16,
+            )
+            doc.set_metadata({"title": "Authoritative Metadata Title"})
+            meta_pdf = doc.tobytes()
+        assert (
+            extract_uploaded_pdf(meta_pdf, "raw_file.pdf")["title"]
+            == "Authoritative Metadata Title"
+        )
+
+        # 2. Generic metadata title falls back to largest page-1 heading
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.insert_textbox(
+                fitz.Rect(40, 40, 560, 100),
+                "Real Extracted Heading Title",
+                fontsize=18,
+            )
+            page.insert_textbox(
+                fitz.Rect(40, 140, 560, 240),
+                "Smaller body text paragraph underneath.",
+                fontsize=10,
+            )
+            doc.set_metadata({"title": "Untitled"})
+            heading_pdf = doc.tobytes()
+        assert (
+            extract_uploaded_pdf(heading_pdf, "raw_file.pdf")["title"]
+            == "Real Extracted Heading Title"
+        )
+
+        # 3. Bare filename stem used when metadata & page-1 text are non-title noise
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.insert_textbox(
+                fitz.Rect(40, 40, 560, 100),
+                "12345",
+                fontsize=14,
+            )
+            doc.set_metadata({"title": "raw_file"})
+            fallback_pdf = doc.tobytes()
+        assert extract_uploaded_pdf(fallback_pdf, "raw_file.pdf")["title"] == "raw_file"
+
+    def test_upload_title_ignores_chart_axis_labels_and_lower_page_text(self) -> None:
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            # Real title in the top 35% (y=50 < 280) at 16pt
+            page.insert_textbox(
+                fitz.Rect(40, 50, 560, 120),
+                "Deep Residual Learning for Image Recognition",
+                fontsize=16,
+            )
+            # Chart axis label even in top 35% with %, iter., repeated tokens at 22pt
+            page.insert_textbox(
+                fitz.Rect(40, 180, 560, 240),
+                "training error (%) test error (%) iter. (1e4)",
+                fontsize=22,
+            )
+            # Huge heading in the lower half of page 1 (y=450 >= 280) must be ignored
+            page.insert_textbox(
+                fitz.Rect(40, 450, 560, 520),
+                "Lower Half Figure Caption Heading",
+                fontsize=26,
+            )
+            doc.set_metadata({"title": ""})
+            pdf_bytes = doc.tobytes()
+
+        assert (
+            extract_uploaded_pdf(pdf_bytes, "a.pdf")["title"]
+            == "Deep Residual Learning for Image Recognition"
+        )
 
     def test_schemas_enforce_page_number_and_non_empty_ids(self) -> None:
         with pytest.raises(ValidationError):

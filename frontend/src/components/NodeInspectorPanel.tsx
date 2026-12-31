@@ -24,7 +24,7 @@ export function NodeInspectorPanel({
 }: NodeInspectorPanelProps) {
   if (!selectedNode) {
     return (
-      <aside className="flex h-full w-full flex-col overflow-y-auto border-t border-slate-200 bg-white p-5 md:w-[340px] md:border-l md:border-t-0 lg:w-[380px]">
+      <aside className="flex h-full min-h-0 w-full flex-col overflow-y-auto border-t border-slate-200 bg-white p-5 pb-6 md:w-[340px] md:border-l md:border-t-0 lg:w-[380px]">
         {graph ? (
           <div className="space-y-4">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-500">
@@ -112,10 +112,10 @@ export function NodeInspectorPanel({
   const { Icon } = theme;
 
   return (
-    <aside className="flex h-full w-full flex-col overflow-y-auto border-t border-slate-200 bg-white md:w-[340px] md:border-l md:border-t-0 lg:w-[380px]">
+    <aside className="flex h-full min-h-0 w-full flex-col overflow-y-auto border-t border-slate-200 bg-white md:w-[340px] md:border-l md:border-t-0 lg:w-[380px]">
       <div className={`h-1.5 w-full shrink-0 ${theme.accentBarClass}`} />
 
-      <div className="flex-1 space-y-5 p-5">
+      <div className="flex-1 space-y-5 p-5 pb-6">
         <div className="flex items-start justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <span

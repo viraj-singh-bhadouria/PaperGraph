@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
@@ -23,6 +24,43 @@ _ALLOWED_ARXIV_HOSTS = frozenset({"arxiv.org", "www.arxiv.org", "export.arxiv.or
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 _ARXIV_PDF_URL_TEMPLATE = "https://arxiv.org/pdf/{paper_id}.pdf"
 _DEFAULT_UPLOAD_TITLE = "Uploaded PDF"
+_GENERIC_TITLE_VALUES = frozenset(
+    {
+        "untitled",
+        "document",
+        "paper",
+        "latex",
+        "microsoft word",
+        "presentation",
+        "slide",
+        "report",
+    }
+)
+_FILENAME_EXT_SUFFIXES = (".pdf", ".doc", ".docx", ".tex", ".txt", ".ppt", ".pptx")
+_MIN_TITLE_LENGTH = 4
+_MIN_TITLE_ALPHA_WORDS = 3
+_MAX_TITLE_LENGTH = 200
+_HEADING_FONT_TOLERANCE = 0.5
+_TOP_PAGE_FRACTION = 0.35
+_TITLE_LINE_GAP_FACTOR = 1.8
+_TITLE_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "by",
+        "for",
+        "from",
+        "in",
+        "of",
+        "on",
+        "the",
+        "to",
+        "via",
+        "with",
+    }
+)
+_NON_TITLE_MARKERS = ("%", "iter.")
 
 _LIGATURE_TABLE = str.maketrans(
     {
@@ -544,12 +582,111 @@ def fetch_arxiv_paper(raw_input: str) -> PaperPayload:
     }
 
 
+def _has_repeated_content_tokens(cleaned: str) -> bool:
+    """Return True if a non-stopword token repeats (typical of axis/chart labels)."""
+    seen: set[str] = set()
+    for raw_token in cleaned.lower().split():
+        token = raw_token.strip(".,;:!?()[]{}'\"")
+        if (
+            not token
+            or token in _TITLE_STOPWORDS
+            or not any(ch.isalpha() for ch in token)
+        ):
+            continue
+        if token in seen:
+            return True
+        seen.add(token)
+    return False
+
+
+def _is_valid_title_candidate(candidate: str, filename_stem: str) -> bool:
+    """Return True if candidate looks like a real document title rather than noise."""
+    cleaned = " ".join(candidate.split())
+    lowered = cleaned.lower()
+    alpha_words = re.findall(r"[A-Za-z]{2,}", cleaned)
+    return bool(
+        len(cleaned) >= _MIN_TITLE_LENGTH
+        and lowered not in _GENERIC_TITLE_VALUES
+        and not lowered.endswith(_FILENAME_EXT_SUFFIXES)
+        and not (filename_stem and lowered == filename_stem.lower())
+        and not any(marker in lowered for marker in _NON_TITLE_MARKERS)
+        and not lowered.startswith(("http://", "https://", "arxiv:"))
+        and len(alpha_words) >= _MIN_TITLE_ALPHA_WORDS
+        and not _has_repeated_content_tokens(cleaned)
+    )
+
+
+def _extract_first_page_heading(page: fitz.Page, filename_stem: str) -> str:
+    """Pick the largest contiguous heading line(s) from the top 35% of page 1."""
+    page_height = float(page.rect.height)
+    top_cutoff = page_height * _TOP_PAGE_FRACTION if page_height > 0 else float("inf")
+    spans_info: list[tuple[float, float, float, str]] = []
+
+    for raw_block in page.get_text("dict").get("blocks", []):
+        if raw_block.get("type") != 0:
+            continue
+        for line in raw_block.get("lines", []):
+            ly0 = float(line["bbox"][1])
+            ly1 = float(line["bbox"][3])
+            if ly0 >= top_cutoff:
+                continue
+            line_spans = line.get("spans", [])
+            if not line_spans:
+                continue
+            text = _normalize_line_text(
+                "".join(span.get("text", "") for span in line_spans)
+            )
+            if not _is_valid_title_candidate(text, filename_stem):
+                continue
+            max_size = max(float(span.get("size", 0.0)) for span in line_spans)
+            if max_size > 0:
+                spans_info.append((ly0, ly1, max_size, text))
+
+    if not spans_info:
+        return ""
+
+    largest_size = max(item[2] for item in spans_info)
+    candidates = sorted(
+        (
+            item
+            for item in spans_info
+            if item[2] >= largest_size - _HEADING_FONT_TOLERANCE
+        ),
+        key=lambda item: item[0],
+    )
+    title_lines = [candidates[0][3]]
+    prev_y0, prev_y1 = candidates[0][0], candidates[0][1]
+    for ly0, ly1, _size, text in candidates[1:]:
+        line_height = max(prev_y1 - prev_y0, 10.0)
+        if ly0 - prev_y1 > _TITLE_LINE_GAP_FACTOR * line_height:
+            break
+        title_lines.append(text)
+        prev_y0, prev_y1 = ly0, ly1
+
+    joined = " ".join(title_lines)
+    return joined[:_MAX_TITLE_LENGTH].strip()
+
+
+def _extract_pdf_title(pdf_bytes: bytes, filename: str) -> str:
+    """Resolve upload title: metadata title, page-1 heading, then filename stem."""
+    stem = Path(filename).stem.strip() if filename else ""
+    with suppress(Exception), fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        meta_title = " ".join(str((doc.metadata or {}).get("title") or "").split())
+        if _is_valid_title_candidate(meta_title, stem):
+            return meta_title[:_MAX_TITLE_LENGTH].strip()
+
+        if doc.page_count > 0:
+            heading_title = _extract_first_page_heading(doc[0], stem)
+            if heading_title:
+                return heading_title
+
+    return stem or _DEFAULT_UPLOAD_TITLE
+
+
 def extract_uploaded_pdf(pdf_bytes: bytes, filename: str) -> PaperPayload:
     """Validate uploaded PDF bytes, hash contents, and extract column-safe text."""
     content_hash, extracted_text = _extract_and_hash_pdf(pdf_bytes)
-
-    stem = Path(filename).stem.strip() if filename else ""
-    title = stem or _DEFAULT_UPLOAD_TITLE
+    title = _extract_pdf_title(pdf_bytes, filename)
 
     return {
         "arxiv_id": content_hash[:12],

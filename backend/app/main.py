@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, TypeVar
@@ -11,7 +12,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app import config
-from app.cache import get_cached_graph, init_cache, set_cached_graph
+from app.cache import (
+    get_cached_graph,
+    get_cached_graph_by_id,
+    init_cache,
+    set_cached_graph,
+)
 from app.extractor import (
     PaperPayload,
     extract_uploaded_pdf,
@@ -105,8 +111,10 @@ def _resolve_or_build_graph(
     paper_data: PaperPayload,
     *,
     force_refresh: bool,
+    started_at: float | None = None,
 ) -> PaperGraph:
     """Return a cached graph when available, otherwise build and cache a new one."""
+    t0 = started_at if started_at is not None else time.perf_counter()
     if not force_refresh:
         cached = get_cached_graph(
             paper_data["arxiv_id"],
@@ -114,10 +122,27 @@ def _resolve_or_build_graph(
             paper_data["content_hash"],
         )
         if cached is not None:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logger.info(
+                "CACHE HIT arxiv_id=%s elapsed_ms=%.1f",
+                cached.arxiv_id,
+                elapsed_ms,
+            )
             return cached
 
     graph = build_paper_graph(dict(paper_data))
+    if not graph.nodes:
+        raise RuntimeError(
+            "Knowledge graph generation returned 0 nodes; refusing to cache "
+            "an empty graph."
+        )
     set_cached_graph(graph)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    logger.info(
+        "CACHE MISS arxiv_id=%s elapsed_ms=%.1f",
+        graph.arxiv_id,
+        elapsed_ms,
+    )
     return graph
 
 
@@ -151,11 +176,25 @@ def analyze_arxiv_paper(payload: ArxivAnalyzeRequest) -> PaperGraph:
     """Fetch, extract, and synthesize a PaperGraph from an arXiv URL or ID."""
 
     def _process() -> PaperGraph:
-        parse_arxiv_id(payload.arxiv_input)
+        started_at = time.perf_counter()
+        canonical_id, requested_version = parse_arxiv_id(payload.arxiv_input)
+
+        if not payload.force_refresh:
+            cached = get_cached_graph_by_id(canonical_id, requested_version)
+            if cached is not None:
+                elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+                logger.info(
+                    "CACHE HIT arxiv_id=%s elapsed_ms=%.1f",
+                    cached.arxiv_id,
+                    elapsed_ms,
+                )
+                return cached
+
         paper_data = fetch_arxiv_paper(payload.arxiv_input)
         return _resolve_or_build_graph(
             paper_data,
             force_refresh=payload.force_refresh,
+            started_at=started_at,
         )
 
     return _run_with_http_errors(_process)

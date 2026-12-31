@@ -393,3 +393,82 @@ class TestBuildPaperGraph:
         )
         with pytest.raises(RuntimeError, match="Network error"):
             build_paper_graph(_sample_paper_data())
+
+    def test_retries_transient_503_and_429_with_backoff(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key")
+        sleep_calls: list[float] = []
+        monkeypatch.setattr(graph_builder.time, "sleep", sleep_calls.append)
+
+        attempts = 0
+        valid_payload = json.dumps(
+            {
+                "nodes": [
+                    {
+                        "id": "transformer",
+                        "label": "Transformer",
+                        "type": "methodology",
+                        "summary": "Core architecture.",
+                        "source_quote": "We propose the Transformer",
+                        "page_number": 1,
+                    }
+                ],
+                "edges": [],
+            }
+        )
+
+        class _FlakyModels:
+            @staticmethod
+            def generate_content(**_kwargs: Any) -> _FakeResponse:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise genai_errors.APIError(503, {})
+                if attempts == 2:  # noqa: PLR2004
+                    raise genai_errors.APIError(429, {})
+                return _FakeResponse(text=valid_payload)
+
+        class _FlakyClient:
+            def __init__(self, **_kwargs: Any) -> None:
+                self.models = _FlakyModels()
+
+            def __enter__(self) -> "_FlakyClient":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        monkeypatch.setattr(graph_builder.genai, "Client", _FlakyClient)
+        graph = build_paper_graph(_sample_paper_data())
+        assert len(graph.nodes) == 1
+        assert sleep_calls == [1.0, 2.0]
+
+    def test_exhausted_503_retries_raise_runtime_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key")
+        sleep_calls: list[float] = []
+        monkeypatch.setattr(graph_builder.time, "sleep", sleep_calls.append)
+
+        monkeypatch.setattr(
+            graph_builder.genai,
+            "Client",
+            _make_fake_genai_client(error=genai_errors.APIError(503, {})),
+        )
+        with pytest.raises(RuntimeError, match="HTTP 503"):
+            build_paper_graph(_sample_paper_data())
+        assert sleep_calls == [1.0, 2.0]
+
+    def test_rejects_empty_zero_node_graph(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key")
+        empty_payload = json.dumps({"nodes": [], "edges": []})
+        monkeypatch.setattr(
+            graph_builder.genai,
+            "Client",
+            _make_fake_genai_client(response=_FakeResponse(text=empty_payload)),
+        )
+        with pytest.raises(RuntimeError, match="empty knowledge graph"):
+            build_paper_graph(_sample_paper_data())

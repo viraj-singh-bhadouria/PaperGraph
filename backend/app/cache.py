@@ -32,6 +32,22 @@ FROM paper_graphs
 WHERE arxiv_id = ? AND arxiv_version = ? AND content_hash = ?
 """
 
+_SELECT_BY_ID_VERSION_SQL = """
+SELECT graph_json
+FROM paper_graphs
+WHERE arxiv_id = ? AND arxiv_version = ?
+ORDER BY created_at DESC
+LIMIT 1
+"""
+
+_SELECT_LATEST_BY_ID_SQL = """
+SELECT graph_json
+FROM paper_graphs
+WHERE arxiv_id = ?
+ORDER BY created_at DESC
+LIMIT 1
+"""
+
 _UPSERT_GRAPH_SQL = """
 INSERT OR REPLACE INTO paper_graphs (
     arxiv_id,
@@ -78,6 +94,20 @@ def init_cache(db_path: Path | str | None = None) -> None:
         conn.execute(_CREATE_TABLE_SQL)
 
 
+def _parse_cached_row(
+    row: tuple[str] | None,
+    cache_label: str,
+) -> PaperGraph | None:
+    """Validate serialized cached JSON row, returning None on miss or corruption."""
+    if row is None:
+        return None
+    try:
+        return PaperGraph.model_validate_json(row[0])
+    except (ValidationError, ValueError) as exc:
+        logger.warning("Corrupt cached JSON for %s: %s", cache_label, exc)
+        return None
+
+
 def get_cached_graph(
     arxiv_id: str,
     arxiv_version: str | None,
@@ -93,21 +123,29 @@ def get_cached_graph(
             (arxiv_id, version_key, content_hash),
         ).fetchone()
 
-    if row is None:
-        return None
+    return _parse_cached_row(row, f"({arxiv_id}, {version_key}, {content_hash[:12]})")
 
-    raw_json: str = row[0]
-    try:
-        return PaperGraph.model_validate_json(raw_json)
-    except (ValidationError, ValueError) as exc:
-        logger.warning(
-            "Corrupt cached JSON for (%s, %s, %s): %s",
-            arxiv_id,
-            version_key,
-            content_hash[:12],
-            exc,
-        )
-        return None
+
+def get_cached_graph_by_id(
+    arxiv_id: str,
+    arxiv_version: str | None = None,
+    db_path: Path | str | None = None,
+) -> PaperGraph | None:
+    """Fetch cached PaperGraph by (arxiv_id, arxiv_version) before PDF download."""
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute(_CREATE_TABLE_SQL)
+        if arxiv_version is not None:
+            version_key = _normalize_version(arxiv_version)
+            row = conn.execute(
+                _SELECT_BY_ID_VERSION_SQL,
+                (arxiv_id, version_key),
+            ).fetchone()
+            label = f"({arxiv_id}, {version_key})"
+        else:
+            row = conn.execute(_SELECT_LATEST_BY_ID_SQL, (arxiv_id,)).fetchone()
+            label = f"({arxiv_id}, latest)"
+
+    return _parse_cached_row(row, label)
 
 
 def set_cached_graph(
