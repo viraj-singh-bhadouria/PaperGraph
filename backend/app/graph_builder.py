@@ -20,6 +20,28 @@ _MS_PER_SECOND = 1000
 _EXTRACTION_TEMPERATURE = 0.1
 _HTTP_TIMEOUT_STATUS_CODES = frozenset({408, 504})
 _PAPER_TEXT_TAG_RE = re.compile(r"</?\s*paper_text\s*>", re.IGNORECASE)
+_HYPHEN_BREAK_RE = re.compile(r"-\s+")
+_INTRAWORD_HYPHEN_RE = re.compile(r"(?<=\w)-(?=\w)")
+_PUNCTUATION_RE = re.compile(r"[^\w\s]")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_NORMALIZE_CHAR_TABLE = str.maketrans(
+    {
+        "\ufb00": "ff",
+        "\ufb01": "fi",
+        "\ufb02": "fl",
+        "\ufb03": "ffi",
+        "\ufb04": "ffl",
+        "\ufb05": "ft",
+        "\ufb06": "st",
+        "\u00a0": " ",
+        "\u00ad": "",
+        "\u200b": "",
+        "\u200c": "",
+        "\u200d": "",
+        "\ufeff": "",
+    }
+)
 
 _SYSTEM_INSTRUCTION = """You are PaperGraph, an expert academic paper synthesizer.
 Analyze the research paper provided inside the <paper_text>...</paper_text> XML tags
@@ -205,6 +227,59 @@ def _generate_graph_response(
         raise RuntimeError("Network error while contacting Gemini API.") from exc
 
 
+def normalize_text(text: str) -> str:
+    """Normalize text for resilient quote matching against extracted PDF content."""
+    if not text:
+        return ""
+    cleaned = text.translate(_NORMALIZE_CHAR_TABLE)
+    cleaned = _HYPHEN_BREAK_RE.sub("", cleaned)
+    cleaned = _INTRAWORD_HYPHEN_RE.sub("", cleaned)
+    cleaned = _PUNCTUATION_RE.sub(" ", cleaned)
+    return _WHITESPACE_RE.sub(" ", cleaned).strip().lower()
+
+
+def sanitize_graph(graph: PaperGraph) -> PaperGraph:
+    """Deduplicate nodes/edges and remove self-loops and dangling references."""
+    seen_node_ids: set[str] = set()
+    unique_nodes: list[PaperNode] = []
+    for node in graph.nodes:
+        if node.id not in seen_node_ids:
+            seen_node_ids.add(node.id)
+            unique_nodes.append(node)
+
+    seen_edges: set[tuple[str, str, EdgeRelation]] = set()
+    clean_edges: list[PaperEdge] = []
+    for edge in graph.edges:
+        if edge.source == edge.target:
+            continue
+        if edge.source not in seen_node_ids or edge.target not in seen_node_ids:
+            continue
+        edge_key = (edge.source, edge.target, edge.relation)
+        if edge_key in seen_edges:
+            continue
+        seen_edges.add(edge_key)
+        clean_edges.append(edge)
+
+    return graph.model_copy(update={"nodes": unique_nodes, "edges": clean_edges})
+
+
+def verify_quotes(graph: PaperGraph, raw_text: str) -> PaperGraph:
+    """Mark quote_verified True strictly when normalized quote matches source text."""
+    normalized_source = normalize_text(raw_text)
+    verified_nodes: list[PaperNode] = []
+
+    for node in graph.nodes:
+        normalized_quote = normalize_text(node.source_quote or "")
+        is_verified = bool(
+            normalized_source
+            and normalized_quote
+            and normalized_quote in normalized_source
+        )
+        verified_nodes.append(node.model_copy(update={"quote_verified": is_verified}))
+
+    return graph.model_copy(update={"nodes": verified_nodes})
+
+
 def build_paper_graph(paper_data: dict[str, Any]) -> PaperGraph:
     """Build a PaperGraph from extractor output using Gemini structured outputs."""
     api_key = config.GEMINI_API_KEY
@@ -225,4 +300,6 @@ def build_paper_graph(paper_data: dict[str, Any]) -> PaperGraph:
         timeout_seconds=config.HTTP_TIMEOUT_SECONDS,
     )
     extracted = _parse_extracted_graph(response)
-    return _assemble_paper_graph(paper_data, extracted)
+    assembled = _assemble_paper_graph(paper_data, extracted)
+    sanitized = sanitize_graph(assembled)
+    return verify_quotes(sanitized, extracted_text)
