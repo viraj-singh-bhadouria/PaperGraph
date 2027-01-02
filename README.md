@@ -2,7 +2,7 @@
 
 Interactive AI research paper synthesizer that turns **arXiv PDFs** into structured, explorable knowledge graphs using **FastAPI**, **Next.js**, **React Flow**, and **Gemini**.
 
-> **Status:** Active Development — **MVP Complete** (Backend + Frontend + End-to-End Hardening)
+> **Status:** MVP Complete (End-to-End Working — Backend, Hardened Extractor, SQLite WAL Cache, History Drawer, KaTeX Equations, Mermaid/Markdown Export & 117 Passing Unit Tests)
 
 ---
 
@@ -17,9 +17,12 @@ Reading dense 15-page ML research papers linearly makes it hard to track how pro
 - **Verified Quotes (`quote_verified`):** Checks every node's `source_quote` against hyphen- and ligature-normalized PDF text using strict exact-substring matching and surfaces `Verified Quote` / `Unverified` badges.
 - **Pre-Download SQLite WAL Caching:** Caches graphs in SQLite (`WAL` mode) keyed by `(arxiv_id, arxiv_version, content_hash)` and performs fast pre-download `(arxiv_id, arxiv_version)` lookups on `POST /api/paper/arxiv` so repeat requests skip downloading PDFs and calling Gemini (unless `force_refresh: true`).
 - **Interactive Knowledge Graph & Sample Preview:** Auto-laid-out Top-to-Bottom (`TB`) and Left-to-Right (`LR`) views powered by `@xyflow/react` and `@dagrejs/dagre`, plus a built-in `sampleGraph.ts` fixture (*Attention Is All You Need*) for instant backend-free UI preview.
-- **Node & Paper Inspector:** Click any node to inspect its summary, `p. N` page citation, monospace LaTeX equation, and quote verification badge—or view the paper overview when no node is selected.
-- **Export Ready *(Planned — Week 5)*:** Export graphs as **Mermaid.js** diagrams or Notion/Obsidian-ready **Markdown** study notes.
-- **Multi-Paper Lineage *(Planned — Week 5)*:** Compare 2–3 papers side by side to map cross-paper relationships (`extends`, `mitigates`, `outperforms`).
+- **Node & Paper Inspector:** Click any node to inspect its summary, `p. N` page citation, rendered LaTeX equation, and quote verification badge—or view the paper overview when no node is selected.
+- **Rendered KaTeX Equations:** Displays LaTeX equations cleanly via `katex` (`MathBlock.tsx`) with a safe monospace fallback and one-click LaTeX copy.
+- **Mermaid.js & Markdown Export:** Copy color-coded `flowchart TD` Mermaid diagrams or download Notion/Obsidian-ready `.md` study notes (metadata, abstract, summary table, grouped nodes, equations, and verified quotes).
+- **SQLite History Drawer:** Browse, instantly reopen, or delete previously analyzed papers via `GET /api/papers`, `GET /api/papers/{content_hash}`, and `DELETE /api/papers/{content_hash}`.
+- **Smart PDF Upload Hardening:** Rejects flattened/scanned/Print-to-PDF uploads with a clear message, extracts multi-line page-1 titles, and parses standalone/inline abstracts for uploaded PDFs.
+- **Multi-Paper Lineage *(Planned — Optional)*:** Compare 2–3 papers side by side to map cross-paper relationships (`extends`, `mitigates`, `outperforms`).
 
 ---
 
@@ -188,8 +191,9 @@ npm run build
 - [x] **Week 1:** Backend scaffolding, hardened column-safe PDF extractor, SSRF/streaming defenses, Pydantic v2 schemas & unit tests
 - [x] **Week 2:** Gemini structured outputs, edge sanitization, quote verification (`quote_verified`), SQLite WAL cache & FastAPI routes (`/api/health`, `/api/paper/arxiv`, `/api/paper/upload`)
 - [x] **Week 3:** Next.js App Router frontend, `@xyflow/react` + `@dagrejs/dagre` memoized canvas, `PaperNodeCard`, `NodeInspectorPanel`, `PaperInputBar` & `sampleGraph.ts`
-- [x] **End-to-End Hardening:** Pre-download SQLite cache lookup, smart page-1 PDF title extraction, `0`-node guard (`502` / no caching), transient `429`/`503` retries, `MAX_CHARS=45000`, `HTTP_TIMEOUT_SECONDS=90` & inspector scroll fix
-- [ ] **Week 4–5:** Rendered KaTeX equations, history drawer, Mermaid.js / Markdown export & Multi-Paper Lineage comparison
+- [x] **End-to-End Hardening:** Pre-download SQLite cache lookup, smart page-1 PDF title & abstract extraction, flattened/Print-to-PDF guard, `0`-node guard (`502` / no caching), transient `429`/`503` retries, `MAX_CHARS=45000`, `HTTP_TIMEOUT_SECONDS=90`, inspector scroll fix & 117 passing unit tests
+- [x] **Week 4–5 (Part 1 & 2):** Rendered KaTeX equations (`MathBlock.tsx`), Mermaid.js / Markdown export (`exporters.ts`) & SQLite History Drawer (`HistoryDrawer.tsx`)
+- [ ] **Multi-Paper Lineage *(Optional)*:** Compare 2–3 cached papers with grounded cross-paper edges
 - [ ] **Week 6:** Docker Compose setup, demo GIF & open-source release
 
 ---
