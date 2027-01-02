@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  Clock,
   Copy,
   Download,
   GitFork,
@@ -12,11 +13,13 @@ import {
 } from "lucide-react";
 
 import { GraphCanvas } from "@/components/GraphCanvas";
+import { HistoryDrawer } from "@/components/HistoryDrawer";
 import { NodeInspectorPanel } from "@/components/NodeInspectorPanel";
 import { PaperInputBar } from "@/components/PaperInputBar";
 import {
   ApiError,
   analyzeArxivPaper,
+  fetchCachedPaper,
   uploadPaperPdf,
 } from "@/lib/api";
 import {
@@ -34,6 +37,7 @@ export default function HomePage() {
   const [selectedNode, setSelectedNode] = useState<PaperNode | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [mermaidCopied, setMermaidCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -128,6 +132,25 @@ export default function HomePage() {
     setSelectedNode(SAMPLE_PAPER_GRAPH.nodes[1] ?? null);
   }, []);
 
+  const handleSelectCachedPaper = useCallback(async (contentHash: string) => {
+    setHistoryOpen(false);
+    setIsLoading(true);
+    setErrorMessage(null);
+    try {
+      const result = await fetchCachedPaper(contentHash);
+      setGraph(result);
+      setSelectedNode(null);
+    } catch (error: unknown) {
+      const message =
+        error instanceof ApiError
+          ? error.message
+          : "Unable to load the selected cached paper.";
+      setErrorMessage(message);
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-slate-50 text-slate-900">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5">
@@ -145,54 +168,65 @@ export default function HomePage() {
           </div>
         </div>
 
-        {graph && (
-          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
-            <span className="max-w-[320px] truncate font-semibold text-slate-800">
-              {graph.title}
-            </span>
-            {graph.authors.length > 0 && (
-              <span className="hidden max-w-[200px] truncate text-slate-500 xl:inline">
-                {graph.authors.slice(0, 2).join(", ")}
-                {graph.authors.length > 2 ? " et al." : ""}
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+          {graph && (
+            <>
+              <span className="max-w-[300px] truncate font-semibold text-slate-800">
+                {graph.title}
               </span>
-            )}
-            <span className="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-700">
-              {graph.arxiv_id}
-              {graph.arxiv_version ? ` · ${graph.arxiv_version}` : ""}
-            </span>
+              {graph.authors.length > 0 && (
+                <span className="hidden max-w-[180px] truncate text-slate-500 xl:inline">
+                  {graph.authors.slice(0, 2).join(", ")}
+                  {graph.authors.length > 2 ? " et al." : ""}
+                </span>
+              )}
+              <span className="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-700">
+                {graph.arxiv_id}
+                {graph.arxiv_version ? ` · ${graph.arxiv_version}` : ""}
+              </span>
 
-            <div className="ml-1 inline-flex items-center gap-1.5 border-l border-slate-200 pl-2">
-              <button
-                type="button"
-                onClick={handleCopyMermaid}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50"
-              >
-                {mermaidCopied ? (
-                  <>
-                    <Check
-                      className="h-3 w-3 text-emerald-600"
-                      aria-hidden="true"
-                    />
-                    Copied!
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" aria-hidden="true" />
-                    Copy Mermaid
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={handleDownloadMarkdown}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50"
-              >
-                <Download className="h-3 w-3" aria-hidden="true" />
-                Download .md
-              </button>
-            </div>
-          </div>
-        )}
+              <div className="ml-1 inline-flex items-center gap-1.5 border-l border-slate-200 pl-2">
+                <button
+                  type="button"
+                  onClick={handleCopyMermaid}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                >
+                  {mermaidCopied ? (
+                    <>
+                      <Check
+                        className="h-3 w-3 text-emerald-600"
+                        aria-hidden="true"
+                      />
+                      Copied!
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" aria-hidden="true" />
+                      Copy Mermaid
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadMarkdown}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                >
+                  <Download className="h-3 w-3" aria-hidden="true" />
+                  Download .md
+                </button>
+              </div>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setHistoryOpen(true)}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-100"
+          >
+            <Clock className="h-3 w-3" aria-hidden="true" />
+            History
+          </button>
+        </div>
       </header>
 
       <PaperInputBar
@@ -265,6 +299,13 @@ export default function HomePage() {
           onClose={() => setSelectedNode(null)}
         />
       </main>
+
+      <HistoryDrawer
+        isOpen={historyOpen}
+        activeContentHash={graph?.content_hash ?? null}
+        onClose={() => setHistoryOpen(false)}
+        onSelectPaper={handleSelectCachedPaper}
+      />
     </div>
   );
 }

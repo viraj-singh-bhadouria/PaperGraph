@@ -51,3 +51,21 @@ export interface PaperGraph {
 export interface HealthResponse {
   status: string;
 }
+
+export type PaperSourceType = "arxiv" | "upload";
+
+export interface PaperHistoryItem {
+  arxiv_id: string;
+  arxiv_version: string | null;
+  content_hash: string;
+  title: string;
+  source_type: PaperSourceType;
+  node_count: number;
+  edge_count: number;
+  created_at: string;
+}
+
+export interface DeletePaperResponse {
+  status: string;
+  content_hash: string;
+}

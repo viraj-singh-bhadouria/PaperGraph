@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from app import config
-from app.schemas import PaperGraph
+from app.schemas import PaperGraph, PaperHistoryItem
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,26 @@ FROM paper_graphs
 WHERE arxiv_id = ?
 ORDER BY created_at DESC
 LIMIT 1
+"""
+
+_SELECT_BY_HASH_SQL = """
+SELECT graph_json
+FROM paper_graphs
+WHERE content_hash = ?
+ORDER BY created_at DESC
+LIMIT 1
+"""
+
+_SELECT_HISTORY_SQL = """
+SELECT arxiv_id, arxiv_version, content_hash, graph_json, created_at
+FROM paper_graphs
+ORDER BY created_at DESC
+LIMIT ?
+"""
+
+_DELETE_BY_HASH_SQL = """
+DELETE FROM paper_graphs
+WHERE content_hash = ?
 """
 
 _UPSERT_GRAPH_SQL = """
@@ -169,6 +189,66 @@ def set_cached_graph(
                 created_at,
             ),
         )
+
+
+def get_cached_graph_by_hash(
+    content_hash: str,
+    db_path: Path | str | None = None,
+) -> PaperGraph | None:
+    """Fetch a cached PaperGraph directly by its SHA-256 content hash."""
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute(_CREATE_TABLE_SQL)
+        row = conn.execute(_SELECT_BY_HASH_SQL, (content_hash,)).fetchone()
+    return _parse_cached_row(row, f"(hash={content_hash[:12]})")
+
+
+def list_papers(
+    limit: int = 50,
+    db_path: Path | str | None = None,
+) -> list[PaperHistoryItem]:
+    """Return summary metadata for recent cached papers, newest first."""
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute(_CREATE_TABLE_SQL)
+        rows = conn.execute(_SELECT_HISTORY_SQL, (limit,)).fetchall()
+
+    items: list[PaperHistoryItem] = []
+    for arxiv_id, arxiv_version, content_hash, raw_json, created_at in rows:
+        try:
+            graph = PaperGraph.model_validate_json(raw_json)
+        except (ValidationError, ValueError) as exc:
+            logger.warning(
+                "Skipping corrupt cached paper %s in history: %s",
+                str(content_hash)[:12],
+                exc,
+            )
+            continue
+
+        version_value = arxiv_version or None
+        source_type = "upload" if version_value == "upload" else "arxiv"
+        items.append(
+            PaperHistoryItem(
+                arxiv_id=arxiv_id,
+                arxiv_version=version_value,
+                content_hash=content_hash,
+                title=graph.title or arxiv_id,
+                source_type=source_type,
+                node_count=len(graph.nodes),
+                edge_count=len(graph.edges),
+                created_at=created_at,
+            )
+        )
+    return items
+
+
+def delete_cached_graph_by_hash(
+    content_hash: str,
+    db_path: Path | str | None = None,
+) -> int:
+    """Delete cached entries matching content_hash and return deleted row count."""
+    with closing(_connect(db_path)) as conn, conn:
+        conn.execute(_CREATE_TABLE_SQL)
+        cursor = conn.execute(_DELETE_BY_HASH_SQL, (content_hash,))
+        return cursor.rowcount
 
 
 def delete_cached_graph(

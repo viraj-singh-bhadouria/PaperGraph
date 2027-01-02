@@ -1,6 +1,7 @@
 """Pydantic v2 data contracts for PaperGraph."""
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -85,3 +86,16 @@ class PaperGraph(BaseModel):
     abstract: str
     nodes: list[PaperNode]
     edges: list[PaperEdge]
+
+
+class PaperHistoryItem(BaseModel):
+    """Summary metadata for a cached paper entry shown in the history drawer."""
+
+    arxiv_id: str = Field(..., min_length=1)
+    arxiv_version: str | None = None
+    content_hash: str = Field(..., min_length=1)
+    title: str
+    source_type: Literal["arxiv", "upload"]
+    node_count: int = Field(..., ge=0)
+    edge_count: int = Field(..., ge=0)
+    created_at: str

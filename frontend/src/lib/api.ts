@@ -1,8 +1,14 @@
-import type { HealthResponse, PaperGraph } from "@/types/papergraph";
+import type {
+  DeletePaperResponse,
+  HealthResponse,
+  PaperGraph,
+  PaperHistoryItem,
+} from "@/types/papergraph";
 
 const API_HEALTH_PATH = "/api/health";
 const API_ARXIV_PATH = "/api/paper/arxiv";
 const API_UPLOAD_PATH = "/api/paper/upload";
+const API_PAPERS_PATH = "/api/papers";
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -105,4 +111,31 @@ export async function uploadPaperPdf(
     method: "POST",
     body: formData,
   });
+}
+
+export async function fetchPaperHistory(
+  limit = 50
+): Promise<PaperHistoryItem[]> {
+  return requestJson<PaperHistoryItem[]>(
+    `${API_PAPERS_PATH}?limit=${encodeURIComponent(String(limit))}`,
+    { method: "GET" }
+  );
+}
+
+export async function fetchCachedPaper(
+  contentHash: string
+): Promise<PaperGraph> {
+  return requestJson<PaperGraph>(
+    `${API_PAPERS_PATH}/${encodeURIComponent(contentHash)}`,
+    { method: "GET" }
+  );
+}
+
+export async function deleteCachedPaper(
+  contentHash: string
+): Promise<DeletePaperResponse> {
+  return requestJson<DeletePaperResponse>(
+    `${API_PAPERS_PATH}/${encodeURIComponent(contentHash)}`,
+    { method: "DELETE" }
+  );
 }

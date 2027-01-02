@@ -7,9 +7,12 @@ from pathlib import Path
 from app.cache import (
     count_cached_graphs,
     delete_cached_graph,
+    delete_cached_graph_by_hash,
     get_cached_graph,
+    get_cached_graph_by_hash,
     get_cached_graph_by_id,
     init_cache,
+    list_papers,
     set_cached_graph,
 )
 from app.schemas import EdgeRelation, NodeType, PaperEdge, PaperGraph, PaperNode
@@ -120,3 +123,45 @@ def test_get_cached_graph_by_id_lookup(tmp_path: Path) -> None:
     assert get_cached_graph_by_id("1706.03762", None, db_path) == graph
     assert get_cached_graph_by_id("1706.03762", "v1", db_path) is None
     assert get_cached_graph_by_id("9999.99999", None, db_path) is None
+
+
+def test_list_get_and_delete_by_hash(tmp_path: Path) -> None:
+    db_path = tmp_path / "papergraph.db"
+    arxiv_graph = _make_graph(
+        arxiv_id="1706.03762", arxiv_version="v7", content_hash="e" * 64
+    )
+    upload_graph = _make_graph(
+        arxiv_id="deadbeef1234", arxiv_version="upload", content_hash="f" * 64
+    ).model_copy(update={"title": "Uploaded Paper"})
+
+    set_cached_graph(arxiv_graph, db_path)
+    set_cached_graph(upload_graph, db_path)
+
+    # Inject a corrupt row that list_papers must skip safely
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO paper_graphs (
+                arxiv_id, arxiv_version, content_hash, graph_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            ("bad_id", "v1", "1" * 64, "{broken", "2027-01-02T00:00:00+00:00"),
+        )
+
+    items = list_papers(limit=10, db_path=db_path)
+    assert len(items) == 2  # noqa: PLR2004
+    assert items[0].content_hash == "f" * 64
+    assert items[0].source_type == "upload"
+    assert items[0].title == "Uploaded Paper"
+    assert items[0].node_count == 2  # noqa: PLR2004
+    assert items[0].edge_count == 1
+    assert items[1].content_hash == "e" * 64
+    assert items[1].source_type == "arxiv"
+
+    assert get_cached_graph_by_hash("f" * 64, db_path) == upload_graph
+    assert get_cached_graph_by_hash("0" * 64, db_path) is None
+
+    assert delete_cached_graph_by_hash("f" * 64, db_path) == 1
+    assert delete_cached_graph_by_hash("f" * 64, db_path) == 0
+    assert get_cached_graph_by_hash("f" * 64, db_path) is None

@@ -7,15 +7,18 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, TypeVar
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app import config
 from app.cache import (
+    delete_cached_graph_by_hash,
     get_cached_graph,
+    get_cached_graph_by_hash,
     get_cached_graph_by_id,
     init_cache,
+    list_papers,
     set_cached_graph,
 )
 from app.extractor import (
@@ -25,7 +28,7 @@ from app.extractor import (
     parse_arxiv_id,
 )
 from app.graph_builder import MissingApiKeyError, build_paper_graph
-from app.schemas import PaperGraph
+from app.schemas import PaperGraph, PaperHistoryItem
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,13 @@ class HealthResponse(BaseModel):
     """Response payload for the service health endpoint."""
 
     status: str
+
+
+class DeletePaperResponse(BaseModel):
+    """Response payload returned after deleting a cached paper entry."""
+
+    status: str
+    content_hash: str
 
 
 class ArxivAnalyzeRequest(BaseModel):
@@ -169,6 +179,50 @@ async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
 def health_check() -> HealthResponse:
     """Return service liveness status."""
     return HealthResponse(status="ok")
+
+
+@app.get("/api/papers")
+def get_paper_history(
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[PaperHistoryItem]:
+    """List recent cached papers ordered newest first."""
+    return list_papers(limit=limit)
+
+
+@app.get("/api/papers/{content_hash}")
+def get_cached_paper(content_hash: str) -> PaperGraph:
+    """Fetch a full cached PaperGraph directly by its content hash."""
+    cleaned_hash = content_hash.strip()
+    if not cleaned_hash:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Content hash cannot be empty.",
+        )
+    graph = get_cached_graph_by_hash(cleaned_hash)
+    if graph is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Cached paper not found.",
+        )
+    return graph
+
+
+@app.delete("/api/papers/{content_hash}")
+def delete_cached_paper(content_hash: str) -> DeletePaperResponse:
+    """Delete a cached PaperGraph entry by its content hash."""
+    cleaned_hash = content_hash.strip()
+    if not cleaned_hash:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Content hash cannot be empty.",
+        )
+    deleted_count = delete_cached_graph_by_hash(cleaned_hash)
+    if deleted_count == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Cached paper not found.",
+        )
+    return DeletePaperResponse(status="deleted", content_hash=cleaned_hash)
 
 
 @app.post("/api/paper/arxiv")

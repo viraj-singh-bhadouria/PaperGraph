@@ -7,7 +7,14 @@ from fastapi.testclient import TestClient
 
 from app import config, main
 from app.graph_builder import MissingApiKeyError
-from app.schemas import EdgeRelation, NodeType, PaperEdge, PaperGraph, PaperNode
+from app.schemas import (
+    EdgeRelation,
+    NodeType,
+    PaperEdge,
+    PaperGraph,
+    PaperHistoryItem,
+    PaperNode,
+)
 
 
 def _sample_payload() -> dict[str, Any]:
@@ -282,3 +289,60 @@ class TestErrorMappingMatrix:
         assert detail
         assert forbidden_fragment not in detail
         assert "Traceback" not in detail
+
+
+class TestHistoryEndpoints:
+    def test_list_papers_returns_history_items(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        item = PaperHistoryItem(
+            arxiv_id="1706.03762",
+            arxiv_version="v7",
+            content_hash="a" * 64,
+            title="Attention Is All You Need",
+            source_type="arxiv",
+            node_count=2,
+            edge_count=1,
+            created_at="2027-01-02T00:00:00+00:00",
+        )
+        monkeypatch.setattr(main, "list_papers", lambda limit=50: [item][:limit])
+
+        response = client.get("/api/papers")
+        assert response.status_code == 200  # noqa: PLR2004
+        body = response.json()
+        assert len(body) == 1
+        assert body[0]["title"] == "Attention Is All You Need"
+        assert body[0]["source_type"] == "arxiv"
+
+    def test_get_cached_paper_returns_graph_or_404(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sample = _sample_graph()
+        monkeypatch.setattr(
+            main,
+            "get_cached_graph_by_hash",
+            lambda h: sample if h == "a" * 64 else None,
+        )
+
+        ok_resp = client.get(f"/api/papers/{'a' * 64}")
+        assert ok_resp.status_code == 200  # noqa: PLR2004
+        assert PaperGraph.model_validate(ok_resp.json()) == sample
+
+        miss_resp = client.get(f"/api/papers/{'b' * 64}")
+        assert miss_resp.status_code == 404  # noqa: PLR2004
+
+    def test_delete_cached_paper_returns_status_or_404(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            main,
+            "delete_cached_graph_by_hash",
+            lambda h: 1 if h == "a" * 64 else 0,
+        )
+
+        ok_resp = client.delete(f"/api/papers/{'a' * 64}")
+        assert ok_resp.status_code == 200  # noqa: PLR2004
+        assert ok_resp.json() == {"status": "deleted", "content_hash": "a" * 64}
+
+        miss_resp = client.delete(f"/api/papers/{'b' * 64}")
+        assert miss_resp.status_code == 404  # noqa: PLR2004
