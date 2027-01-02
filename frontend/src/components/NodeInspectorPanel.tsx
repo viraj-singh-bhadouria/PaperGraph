@@ -8,6 +8,7 @@ import {
   X,
 } from "lucide-react";
 
+import { MathBlock } from "@/components/MathBlock";
 import { NODE_TYPE_THEMES } from "@/components/PaperNodeCard";
 import type { PaperGraph, PaperNode } from "@/types/papergraph";
 
@@ -150,16 +151,7 @@ export function NodeInspectorPanel({
           </p>
         </div>
 
-        {selectedNode.latex && (
-          <div className="space-y-1.5">
-            <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Equation (LaTeX)
-            </div>
-            <pre className="overflow-x-auto rounded-lg border border-violet-200 bg-violet-50/60 p-3 font-mono text-xs leading-relaxed text-violet-950">
-              <code>{selectedNode.latex}</code>
-            </pre>
-          </div>
-        )}
+        {selectedNode.latex && <MathBlock latex={selectedNode.latex} />}
 
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">

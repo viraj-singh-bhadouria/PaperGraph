@@ -1,8 +1,11 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
+  Copy,
+  Download,
   GitFork,
   Loader2,
   Sparkles,
@@ -16,14 +19,66 @@ import {
   analyzeArxivPaper,
   uploadPaperPdf,
 } from "@/lib/api";
+import {
+  buildMarkdownFilename,
+  exportToMarkdown,
+  exportToMermaid,
+} from "@/lib/exporters";
 import { SAMPLE_PAPER_GRAPH } from "@/lib/sampleGraph";
 import type { PaperGraph, PaperNode } from "@/types/papergraph";
+
+const EXPORT_FEEDBACK_MS = 1800;
 
 export default function HomePage() {
   const [graph, setGraph] = useState<PaperGraph | null>(null);
   const [selectedNode, setSelectedNode] = useState<PaperNode | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [mermaidCopied, setMermaidCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyMermaid = useCallback(async () => {
+    if (!graph) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(exportToMermaid(graph));
+      setMermaidCopied(true);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(
+        () => setMermaidCopied(false),
+        EXPORT_FEEDBACK_MS
+      );
+    } catch {
+      setErrorMessage("Unable to access clipboard. Check browser permissions.");
+    }
+  }, [graph]);
+
+  const handleDownloadMarkdown = useCallback(() => {
+    if (!graph) {
+      return;
+    }
+    const markdown = exportToMarkdown(graph);
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = buildMarkdownFilename(graph);
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  }, [graph]);
 
   const handleAnalyzeArxiv = useCallback(
     async (arxivInput: string, forceRefresh: boolean) => {
@@ -92,11 +147,11 @@ export default function HomePage() {
 
         {graph && (
           <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
-            <span className="truncate font-semibold text-slate-800 max-w-[360px]">
+            <span className="max-w-[320px] truncate font-semibold text-slate-800">
               {graph.title}
             </span>
             {graph.authors.length > 0 && (
-              <span className="hidden truncate text-slate-500 lg:inline max-w-[240px]">
+              <span className="hidden max-w-[200px] truncate text-slate-500 xl:inline">
                 {graph.authors.slice(0, 2).join(", ")}
                 {graph.authors.length > 2 ? " et al." : ""}
               </span>
@@ -105,6 +160,37 @@ export default function HomePage() {
               {graph.arxiv_id}
               {graph.arxiv_version ? ` · ${graph.arxiv_version}` : ""}
             </span>
+
+            <div className="ml-1 inline-flex items-center gap-1.5 border-l border-slate-200 pl-2">
+              <button
+                type="button"
+                onClick={handleCopyMermaid}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50"
+              >
+                {mermaidCopied ? (
+                  <>
+                    <Check
+                      className="h-3 w-3 text-emerald-600"
+                      aria-hidden="true"
+                    />
+                    Copied!
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    Copy Mermaid
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadMarkdown}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50"
+              >
+                <Download className="h-3 w-3" aria-hidden="true" />
+                Download .md
+              </button>
+            </div>
           </div>
         )}
       </header>
