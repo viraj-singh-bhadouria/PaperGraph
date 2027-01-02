@@ -59,17 +59,18 @@ paper text.
 
 EXTRACTION GUIDELINES:
 - Extract 8-14 thorough, well-connected nodes capturing the paper's full structural
-  backbone. Actively cover ALL 6 categories whenever supported by <paper_text>:
-  `problem`, `methodology`, `equation`, `dataset`, `metric`, and `limitation` (fewer
-  only for very short notes).
+  backbone. Aim for comprehensive coverage across ALL 6 categories whenever present
+  in <paper_text>: `problem`, `methodology`, `equation`, `dataset`, `metric`, and
+  `limitation` (fewer only for very short notes).
 - Give every node a unique snake_case `id`, a concise 2-5 word `label`, an accurate
   `type`, and a rich, clear 1-2 sentence `summary`.
 - Populate `latex` only when a key mathematical equation appears, without `$$` or `$`
   wrappers (otherwise null).
-- CRITICAL FOR `source_quote`: copy a short contiguous phrase or sentence verbatim,
-  character-for-character, directly from <paper_text>. Do NOT paraphrase, reorder
-  words, insert ellipses (...), or change wording, so exact-substring verification
-  succeeds reliably. Use null if no exact quote supports the node.
+- CRITICAL FOR `source_quote`: copy a short contiguous phrase or sentence VERBATIM,
+  character-for-character, directly from <paper_text>. Do NOT paraphrase, alter
+  punctuation or spelling, omit middle words, insert ellipses (...), or reorder words,
+  so strict exact-substring verification passes reliably. Use null if no exact quote
+  supports the node.
 - Read `page_number` (1-indexed integer) from the nearest preceding `[[PAGE N]]` marker
   (otherwise null).
 - Connect nodes thoroughly with concise 1-3 word edge `label` values using only valid

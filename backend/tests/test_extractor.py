@@ -621,6 +621,47 @@ class TestPayloadParityAndSchemas:
             == "Deep Residual Learning for Image Recognition"
         )
 
+    def test_upload_title_groups_multiline_title_and_ignores_noise_headers(
+        self,
+    ) -> None:
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            # Simulated arXiv header / watermark and page number noise
+            page.insert_textbox(
+                fitz.Rect(40, 20, 560, 48),
+                "arXiv:1512.03385v1 [cs.CV] 10 Dec 2015",
+                fontsize=18,
+            )
+            page.insert_textbox(
+                fitz.Rect(520, 20, 580, 45),
+                "1",
+                fontsize=14,
+            )
+            # Two-line title where line 2 alone has only 2 alpha words
+            page.insert_textbox(
+                fitz.Rect(40, 90, 560, 150),
+                "Deep Residual Learning for\nImage Recognition",
+                fontsize=17,
+            )
+            # Figure/chart noise elsewhere on page 1
+            page.insert_textbox(
+                fitz.Rect(40, 190, 560, 240),
+                "training error (%) test error (%) iter. (1e4)",
+                fontsize=22,
+            )
+            page.insert_textbox(
+                fitz.Rect(40, 260, 560, 300),
+                "Figure 1: Residual learning building block diagram",
+                fontsize=19,
+            )
+            doc.set_metadata({"title": "a"})
+            pdf_bytes = doc.tobytes()
+
+        assert (
+            extract_uploaded_pdf(pdf_bytes, "a.pdf")["title"]
+            == "Deep Residual Learning for Image Recognition"
+        )
+
     def test_schemas_enforce_page_number_and_non_empty_ids(self) -> None:
         with pytest.raises(ValidationError):
             PaperNode(
