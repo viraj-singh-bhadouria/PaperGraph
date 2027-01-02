@@ -46,6 +46,20 @@ _TITLE_LINE_GAP_FACTOR = 1.8
 _HORIZONTAL_DIR_X_MIN = 0.9
 _HORIZONTAL_DIR_Y_MAX = 0.1
 _MIN_HEADING_LINE_HEIGHT = 10.0
+_MIN_PAGES_FOR_DENSITY_CHECK = 4
+_MIN_AVG_CHARS_PER_PAGE = 120
+_MAX_ABSTRACT_LENGTH = 2500
+_ABSTRACT_HEADING_RE = re.compile(
+    r"^(?i:abstract)(?:\s*[:.\-\u2013\u2014]\s*(?P<inline>.+))?\s*$"
+)
+_ABSTRACT_END_HEADING_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:\d+(?:\.\d+)*\.?|[IVXLC]+\.?)\s+)?(?i:introduction|background|overview)"
+    r"|(?i:keywords|key\s+words|index\s+terms|ccs\s+concepts)(?:\s*[:.\-\u2013\u2014].*)?"
+    r"|\[\[PAGE\s+(?:[3-9]|\d{2,})\]\]"
+    r")\s*$"
+)
+_PAGE_MARKER_LINE_RE = re.compile(r"^\[\[PAGE\s+\d+\]\]$")
 _TITLE_NOISE_PREFIXES = (
     "http://",
     "https://",
@@ -425,6 +439,8 @@ def extract_text_column_safe(pdf_bytes: bytes) -> str:
 
         page_chunks: list[str] = []
         has_extractable_text = False
+        total_body_chars = 0
+        page_count = doc.page_count
         try:
             for page_index, page in enumerate(doc, start=1):
                 text_blocks = _extract_page_text_blocks(page)
@@ -432,6 +448,7 @@ def extract_text_column_safe(pdf_bytes: bytes) -> str:
                 body = "\n\n".join(block.text for block in ordered_blocks)
                 if body:
                     has_extractable_text = True
+                    total_body_chars += len(body)
                     page_chunks.append(f"[[PAGE {page_index}]]\n{body}")
                 else:
                     page_chunks.append(f"[[PAGE {page_index}]]")
@@ -443,6 +460,16 @@ def extract_text_column_safe(pdf_bytes: bytes) -> str:
     if not has_extractable_text:
         raise ValueError(
             "PDF contains no extractable text (it may be scanned or image-only)."
+        )
+
+    if (
+        page_count >= _MIN_PAGES_FOR_DENSITY_CHECK
+        and (total_body_chars / page_count) < _MIN_AVG_CHARS_PER_PAGE
+    ):
+        raise ValueError(
+            "PDF contains almost no selectable text (likely scanned, image-only, "
+            "or flattened via 'Print to PDF'). Download the original PDF instead, "
+            "or enter its arXiv ID/URL."
         )
 
     return "\n\n".join(page_chunks)
@@ -754,10 +781,44 @@ def _extract_pdf_title(pdf_bytes: bytes, filename: str) -> str:
     return stem or _DEFAULT_UPLOAD_TITLE
 
 
+def _extract_pdf_abstract(extracted_text: str) -> str:
+    """Extract the abstract paragraph from early pages of extracted PDF text."""
+    lines = extracted_text.splitlines()
+    capturing = False
+    collected: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not capturing:
+            if re.match(r"^\[\[PAGE\s+(?:[3-9]|\d{2,})\]\]$", stripped):
+                break
+            match = _ABSTRACT_HEADING_RE.match(stripped)
+            if match:
+                capturing = True
+                inline_text = (match.group("inline") or "").strip()
+                if inline_text:
+                    collected.append(inline_text)
+            continue
+
+        if _ABSTRACT_END_HEADING_RE.match(stripped):
+            break
+        if _PAGE_MARKER_LINE_RE.match(stripped):
+            continue
+        collected.append(stripped)
+        if sum(len(part) for part in collected) >= _MAX_ABSTRACT_LENGTH:
+            break
+
+    abstract = " ".join(collected).strip()
+    return abstract[:_MAX_ABSTRACT_LENGTH].strip()
+
+
 def extract_uploaded_pdf(pdf_bytes: bytes, filename: str) -> PaperPayload:
     """Validate uploaded PDF bytes, hash contents, and extract column-safe text."""
     content_hash, extracted_text = _extract_and_hash_pdf(pdf_bytes)
     title = _extract_pdf_title(pdf_bytes, filename)
+    abstract = _extract_pdf_abstract(extracted_text)
 
     return {
         "arxiv_id": content_hash[:12],
@@ -766,6 +827,6 @@ def extract_uploaded_pdf(pdf_bytes: bytes, filename: str) -> PaperPayload:
         "title": title,
         "authors": [],
         "published": "",
-        "abstract": "",
+        "abstract": abstract,
         "extracted_text": extracted_text,
     }

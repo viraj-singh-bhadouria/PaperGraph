@@ -662,6 +662,76 @@ class TestPayloadParityAndSchemas:
             == "Deep Residual Learning for Image Recognition"
         )
 
+    def test_upload_extracts_standalone_and_inline_abstracts(self) -> None:
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.insert_textbox(
+                fitz.Rect(40, 40, 560, 90),
+                "Deep Residual Learning for Image Recognition",
+                fontsize=16,
+            )
+            page.insert_textbox(
+                fitz.Rect(40, 120, 560, 260),
+                (
+                    "Abstract\n"
+                    "Deeper neural networks are more difficult to train. "
+                    "We present a residual learning framework.\n\n"
+                    "1. Introduction\n"
+                    "Deep networks have led to breakthroughs in vision."
+                ),
+                fontsize=11,
+            )
+            doc.set_metadata({"title": ""})
+            standalone_pdf = doc.tobytes()
+
+        extracted = extract_uploaded_pdf(standalone_pdf, "resnet.pdf")
+        assert extracted["abstract"].startswith("Deeper neural networks")
+        assert "residual learning framework" in extracted["abstract"]
+        assert "breakthroughs in vision" not in extracted["abstract"]
+
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.insert_textbox(
+                fitz.Rect(40, 40, 560, 90),
+                "Inline Abstract Example Paper Title",
+                fontsize=16,
+            )
+            page.insert_textbox(
+                fitz.Rect(40, 120, 560, 260),
+                (
+                    "Abstract: We study compact knowledge graph extraction.\n"
+                    "Keywords: graphs, PDFs, extraction"
+                ),
+                fontsize=11,
+            )
+            doc.set_metadata({"title": ""})
+            inline_pdf = doc.tobytes()
+
+        inline_payload = extract_uploaded_pdf(inline_pdf, "inline.pdf")
+        assert inline_payload["abstract"] == (
+            "We study compact knowledge graph extraction."
+        )
+
+    def test_upload_without_abstract_heading_returns_empty_abstract(self) -> None:
+        pdf_bytes = _build_simple_paper_pdf()
+        payload = extract_uploaded_pdf(pdf_bytes, "no_abstract.pdf")
+        assert payload["abstract"] == ""
+
+    def test_flattened_print_to_pdf_low_text_density_raises(self) -> None:
+        with fitz.open() as doc:
+            for idx in range(5):
+                page = doc.new_page(width=600, height=800)
+                if idx == 0:
+                    page.insert_textbox(
+                        fitz.Rect(40, 40, 300, 100),
+                        "training error (%) iter. (1e4)",
+                        fontsize=8,
+                    )
+            flattened_bytes = doc.tobytes()
+
+        with pytest.raises(ValueError, match="Print to PDF"):
+            extract_text_column_safe(flattened_bytes)
+
     def test_schemas_enforce_page_number_and_non_empty_ids(self) -> None:
         with pytest.raises(ValidationError):
             PaperNode(
